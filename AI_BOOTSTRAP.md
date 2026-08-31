@@ -176,10 +176,10 @@ Architecture first.
 
 3. TODO.md
 
-4. docs/Development_Guidelines.md
+4. Index.md
 
-5. docs/World/Concepts.md
+5. README.md
 
-6. Relevant system documents
+6. Relevant system documents, once restored or added
 
 Archive is reference-only.
