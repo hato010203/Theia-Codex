@@ -68,23 +68,14 @@ Repository Manager (Codex)
 
 EquipmentManager
 ↓
-
 GripState
-
 ↓
-
 Combat Resolver
-
 ↓
-
 Combat Profile
-
 ↓
-
 Animation Resolver
-
 ↓
-
 Animation Profile
 
 Everything downstream reads from these resolved profiles.
@@ -181,12 +172,14 @@ Architecture first.
 
 1. AI_BOOTSTRAP.md
 
-2. HISTORY.md
+2. History.md
 
-3. Docs/Development_Guidelines.md
+3. TODO.md
 
-4. Docs/Concepts.md
+4. docs/Development_Guidelines.md
 
-5. Relevant System documents
+5. docs/World/Concepts.md
+
+6. Relevant system documents
 
 Archive is reference-only.
