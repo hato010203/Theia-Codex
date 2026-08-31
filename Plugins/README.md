@@ -87,6 +87,15 @@ EquipmentManager → SpriteLayer ← EquipmentOverlays
 - Shields are Weapons-database entries. The `shields` configuration group only selects the visual asset folder; it does not change database category.
 - Sprite Layer resolves physical Right/Left sockets through EquipmentManager. It never infers an item from Primary/Support role.
 
+## Current integration status
+
+The current source implements the hand-socket, Combat Profile, and Animation Profile layers. The next work is integration and in-engine verification, not first-time implementation.
+
+- `ABS_EquipmentManager`, Character grip handling, `ABS_CombatResolver`, `CombatStyles`, and `ABS_AnimationResolver` are implemented.
+- `ABS_SpriteLayer` is intentionally a Phase 1 proof of concept. It currently reads EquipmentManager's anatomical hand sockets and builds a cached body-plus-overlay composite.
+- Sprite Layer does **not yet** consume `AnimationProfile.socketLayout`. That connection remains an explicit integration task before the visual pipeline can be considered complete.
+- Existing direct `actor.weapons()` gameplay reads have been migrated; remaining occurrences in active plugins are explanatory comments only.
+
 ## Verification hooks
 
 During a map test, run `ABS.AnimationResolver.debugPipeline()` in the developer console to print raw equipment slots, EquipmentManager output, grip state, Combat Profile, Animation Profile, and SpriteLayer cache state for the party leader.
