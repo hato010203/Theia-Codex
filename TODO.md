@@ -1,29 +1,27 @@
 # Current Sprint
 
-Goal: complete the equipment architecture and validate the Phase 1 sprite-layering proof of concept before broad gameplay implementation.
+Goal: integrate and verify the existing ABS implementation in RPG Maker MZ before expanding content or adding broader gameplay systems.
 
 ## High
 
-- Establish EquipmentManager as the only gameplay-facing low-level equipment API.
-  - Preserve Right/Left slots and derive Primary/Support from Dominant Hand.
-  - Migrate direct `actor.weapons()` uses in `ABS_Character.js` and `ABS_Battle.js`.
+- Verify the active plugin load order in RPG Maker MZ.
+  - Confirm the game starts without missing-dependency or duplicate-load errors.
+  - Use `ABS.AnimationResolver.debugPipeline()` during map tests.
 
-- Implement Combat Resolver and immutable Combat Profile.
-  - Resolve gameplay state from EquipmentManager and GripState.
-  - Cache the resolved result; invalidate only on equipment or grip changes.
+- Verify the equipment-to-profile pipeline.
+  - Test Right/Left slots, Dominant Hand, and Primary/Support derivation.
+  - Test grip changes, `<twoHandedRequired>` validation, and Combat Style fallback behavior.
+  - Confirm Combat Profile and Animation Profile rebuild only when their documented inputs change.
 
-- Implement Animation Resolver and immutable Animation Profile.
-  - Keep presentation data separate from Combat Profile.
-  - Sprite Layer reads Animation Profile only.
-
-- Validate and refine Sprite Layer Phase 1.
-  - Compose Body + Weapon + Shield.
-  - Rebuild the bitmap cache on equipment changes only, never during normal movement.
-  - Existing cache proof-of-concept requires in-engine verification.
+- Finish Sprite Layer Phase 1 integration and validation.
+  - Verify cached Body + equipment overlays rebuild only on relevant equipment changes.
+  - Connect Sprite Layer to `AnimationProfile.socketLayout` before treating the visual pipeline as complete.
+  - Test left-handed, empty-hand, shield, and unusual dual-equipment cases.
 
 ## Medium
 
 - UI Prototype
+  - Verify the existing HUD against live HP/AP, stamina, OverDrive, and enemy events.
 
 ## Low
 
