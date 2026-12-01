@@ -291,18 +291,77 @@ const SpriteLayer = (() => {
   }
 
   /**
-   * Get the pixel offset for a given direction from an overlay definition.
+   * Get the pixel offset for a given direction/frame from an overlay
+   * definition.
+   *
+   * Two levels of precision, checked in order:
+   *   1. overlay.frameOffsets[pose][direction][frameIndex] — precise
+   *      per-frame offset (walking arm position changes frame to frame).
+   *      May include x, y, and now angle (degrees). Any field omitted
+   *      falls back to level 2 for that field specifically.
+   *   2. overlay.offsetDownX/Y/Angle etc. — single value applied to all
+   *      3 frames of that direction. This is the ORIGINAL behavior and
+   *      still works unmodified for any overlay that never defines
+   *      frameOffsets — no breaking change to existing EquipmentOverlays.js
+   *      entries. offsetDownAngle etc. default to 0 (no rotation) if
+   *      never specified — existing entries are entirely unaffected.
+   *
    * @param {Object} overlay
-   * @param {number} dir
-   * @returns {{ x: number, y: number }}
+   * @param {number} dir         — RPG Maker direction (2/4/6/8)
+   * @param {number} [frameIndex]— 0/1/2, which of the 3 sheet columns.
+   *                                Omit to get the direction-level
+   *                                fallback value directly (used by
+   *                                frameOffsets' own internal fallback).
+   * @param {string} [pose]      — motion state key, defaults to 'walk'.
+   *                                Accepted now so a future Attack/Guard
+   *                                pose doesn't require another signature
+   *                                change — only overlay.frameOffsets
+   *                                needs a new top-level key when that's
+   *                                actually built.
+   * @returns {{ x: number, y: number, angle: number }} angle in degrees,
+   *          clockwise positive (matches Canvas 2D rotate() convention)
    */
-  function resolveOffset(overlay, dir) {
+  function resolveOffset(overlay, dir, frameIndex, pose = 'walk') {
+    const dirKey = _dirName(dir);
+    const fallback = _resolveDirectionOffset(overlay, dir);
+
+    if (frameIndex === undefined) return fallback;
+
+    const perFrame = overlay.frameOffsets?.[pose]?.[dirKey]?.[frameIndex];
+    if (!perFrame) return fallback;
+
+    // Each field falls back independently — a per-frame entry that only
+    // specifies {angle: 5} still inherits x/y from the direction-level
+    // fallback rather than snapping to (0,0).
+    return {
+      x:     perFrame.x     ?? fallback.x,
+      y:     perFrame.y     ?? fallback.y,
+      angle: perFrame.angle ?? fallback.angle,
+    };
+  }
+
+  /** @returns {'down'|'left'|'right'|'up'} */
+  function _dirName(dir) {
     switch (dir) {
-      case DIR_DOWN:  return { x: overlay.offsetDownX  ?? 0, y: overlay.offsetDownY  ?? 0 };
-      case DIR_LEFT:  return { x: overlay.offsetLeftX  ?? 0, y: overlay.offsetLeftY  ?? 0 };
-      case DIR_RIGHT: return { x: overlay.offsetRightX ?? 0, y: overlay.offsetRightY ?? 0 };
-      case DIR_UP:    return { x: overlay.offsetUpX    ?? 0, y: overlay.offsetUpY    ?? 0 };
-      default:        return { x: 0, y: 0 };
+      case DIR_DOWN:  return 'down';
+      case DIR_LEFT:  return 'left';
+      case DIR_RIGHT: return 'right';
+      case DIR_UP:    return 'up';
+      default:        return 'down';
+    }
+  }
+
+  /** The original single-value-per-direction lookup, now also carrying
+   *  an optional angle (degrees, defaults to 0 — no rotation). Existing
+   *  overlay definitions that never set offsetDownAngle etc. are
+   *  completely unaffected. */
+  function _resolveDirectionOffset(overlay, dir) {
+    switch (dir) {
+      case DIR_DOWN:  return { x: overlay.offsetDownX  ?? 0, y: overlay.offsetDownY  ?? 0, angle: overlay.offsetDownAngle  ?? 0 };
+      case DIR_LEFT:  return { x: overlay.offsetLeftX  ?? 0, y: overlay.offsetLeftY  ?? 0, angle: overlay.offsetLeftAngle  ?? 0 };
+      case DIR_RIGHT: return { x: overlay.offsetRightX ?? 0, y: overlay.offsetRightY ?? 0, angle: overlay.offsetRightAngle ?? 0 };
+      case DIR_UP:    return { x: overlay.offsetUpX    ?? 0, y: overlay.offsetUpY    ?? 0, angle: overlay.offsetUpAngle    ?? 0 };
+      default:        return { x: 0, y: 0, angle: 0 };
     }
   }
 
@@ -348,19 +407,91 @@ const SpriteLayer = (() => {
   }
 
   //===========================================================================
+  // BODY MOTION REGISTRY
+  //===========================================================================
+  // Registers alternate FULL-BODY spritesheets per (actor, pose) — for
+  // motions the standard 3-frame walk sheet genuinely cannot express
+  // (Attack, Guard, etc.). This is deliberately separate from the
+  // equipment overlay registry above: a BodyMotion replaces the BODY
+  // source itself, not just what's layered on top of it.
+  //
+  // Format is intentionally minimal right now — RPG Maker's standard
+  // "N frames × 4 directions, one file" layout, with N allowed to vary
+  // per pose (a Guard pose might be 1-2 frames where Walk is 3). If a
+  // fundamentally different layout is needed later (e.g. per-direction
+  // files), only _loadBodyForPose below needs to change — nothing else
+  // in the composite/cache pipeline assumes this specific format.
+  //
+  // Any pose with no registered BodyMotion automatically falls back to
+  // the actor's normal Walk body (same fallback philosophy as
+  // ABS_AnimationResolver's Common fallback) — registering nothing
+  // keeps existing behavior completely unchanged.
+
+  const _bodyMotionRegistry = new Map(); // `${actorId}_${pose}` -> definition
+
+  /**
+   * Register an alternate body spritesheet for a specific actor + pose.
+   * @param {number} actorId
+   * @param {string} pose            — e.g. 'guard', 'attack'
+   * @param {Object} definition
+   * @param {string} definition.characterName
+   * @param {number} [definition.characterIndex] — defaults to 0
+   * @param {number} [definition.frameCount]     — defaults to 3 (Walk standard)
+   */
+  function registerBodyMotion(actorId, pose, definition) {
+    _bodyMotionRegistry.set(`${actorId}_${pose}`, {
+      actorId,
+      pose,
+      characterName:  definition.characterName,
+      characterIndex: definition.characterIndex ?? 0,
+      frameCount:     definition.frameCount ?? 3,
+    });
+    _log(`Registered body motion: actor ${actorId} pose=${pose} -> ${definition.characterName} (${definition.frameCount ?? 3} frames)`);
+  }
+
+  /**
+   * Look up a registered BodyMotion. Returns null for 'walk' (which
+   * always uses the actor's normal character graphic — no registration
+   * needed) or when nothing is registered for this actor+pose.
+   * @param {Game_Actor} actor
+   * @param {string} pose
+   * @returns {Object|null}
+   */
+  function _getBodyMotion(actor, pose) {
+    if (pose === 'walk') return null;
+    return _bodyMotionRegistry.get(`${actor.actorId()}_${pose}`) ?? null;
+  }
+
+  /**
+   * Resolve which pose to actually build/render for an actor, applying
+   * the fallback rule: if no BodyMotion is registered for the requested
+   * pose, silently use 'walk' instead. This is the ONE place that
+   * fallback decision is made — callers always get back a pose they
+   * can safely build for.
+   * @param {Game_Actor} actor
+   * @param {string} requestedPose
+   * @returns {string} the pose to actually use
+   */
+  function _resolveEffectivePose(actor, requestedPose) {
+    if (requestedPose === 'walk') return 'walk';
+    return _getBodyMotion(actor, requestedPose) ? requestedPose : 'walk';
+  }
+
+  //===========================================================================
   // BITMAP CACHE
   //===========================================================================
 
   const _cache    = new Map();  // cacheKey → Bitmap
-  const _building = new Set();  // actorIds currently being built
+  const _building = new Set();  // `${actorId}_${pose}` currently being built
 
   /**
-   * Build the cache key for an actor.
-   * Changes when body or any overlay changes.
+   * Build the cache key for an actor + pose combination.
+   * Changes when body, pose, or any overlay changes.
    * @param {Game_Actor} actor
+   * @param {string} [pose] — motion state key, defaults to 'walk'
    * @returns {string}
    */
-  function _buildKey(actor) {
+  function _buildKey(actor, pose = 'walk') {
     const body       = actor.characterName();
     const bodyIndex  = actor.characterIndex();
     const rightHand  = _getActorRightHandOverlay(actor);
@@ -370,22 +501,27 @@ const SpriteLayer = (() => {
     // 'right_' prefix, since either item can occupy either socket.
     const rightId    = rightHand ? `right_${rightHand.id}` : '';
     const leftId     = leftHand  ? `left_${leftHand.id}`   : '';
-    return `${body}__${bodyIndex}__${rightId}__${leftId}`;
+    return `${body}__${bodyIndex}__${pose}__${rightId}__${leftId}`;
   }
 
   /**
-   * Retrieve the cached composite bitmap for an actor.
+   * Retrieve the cached composite bitmap for an actor + pose.
    * @param {Game_Actor} actor
+   * @param {string} [pose] — defaults to 'walk'
    * @returns {Bitmap|null}
    */
-  function getCached(actor) {
-    return _cache.get(_buildKey(actor)) ?? null;
+  function getCached(actor, pose = 'walk') {
+    return _cache.get(_buildKey(actor, pose)) ?? null;
   }
 
   /**
-   * Invalidate the cache for an actor (on equipment change).
+   * Invalidate the cache for an actor (on equipment change). Only
+   * clears the 'walk' pose by default — pose-specific composites
+   * (guard, attack, ...) are invalidated separately since they don't
+   * necessarily share the same lifecycle as equipment changes alone
+   * (e.g. a new BodyMotion registration should also invalidate).
    * @param {Game_Actor} actor
-   * @param {string} [oldKey] — key before the change
+   * @param {string} [oldKey] — key before the change (already pose-specific)
    */
   function invalidate(actor, oldKey) {
     const key = oldKey ?? _buildKey(actor);
@@ -394,7 +530,7 @@ const SpriteLayer = (() => {
       _cache.delete(key);
       _log(`Cache invalidated: ${key}`);
     }
-    _building.delete(actor.actorId());
+    _building.delete(`${actor.actorId()}_walk`);
   }
 
   /** Destroy all cached bitmaps and clear the cache entirely. */
@@ -403,6 +539,31 @@ const SpriteLayer = (() => {
     _cache.clear();
     _building.clear();
     _log('Cache cleared.');
+  }
+
+  /**
+   * Invalidate EVERY cached pose for an actor — 'walk' plus any pose
+   * with a registered BodyMotion for this actor. Necessary because a
+   * single equipment change must invalidate whichever poses happen to
+   * be cached, not just whichever pose the character is rendering at
+   * that exact moment — otherwise a cached 'guard' composite could
+   * keep showing stale equipment after a change made while walking.
+   * @param {Game_Actor} actor
+   */
+  function _invalidateAllPosesForActor(actor) {
+    const actorId = actor.actorId();
+    const poses = ['walk'];
+    for (const motion of _bodyMotionRegistry.values()) {
+      if (motion.actorId === actorId) poses.push(motion.pose);
+    }
+    for (const pose of poses) {
+      const key = _buildKey(actor, pose);
+      if (_cache.has(key)) {
+        _cache.get(key)?.destroy?.();
+        _cache.delete(key);
+      }
+      _building.delete(`${actorId}_${pose}`);
+    }
   }
 
   //===========================================================================
@@ -481,13 +642,109 @@ const SpriteLayer = (() => {
   // We blt the body onto the output first, then blt overlays on top.
 
   /**
+   * Determine draw order for overlays based on facing direction.
+   *
+   * When facing RIGHT, the Right Hand is physically closer to the
+   * camera (in front of the body) — its overlay must draw LAST (on
+   * top). The Left Hand is behind the body — draws FIRST (underneath).
+   * Facing LEFT is the mirror: Left Hand draws last (on top), Right
+   * Hand draws first (underneath).
+   *
+   * DOWN and UP have no such "which arm is closer" relationship (the
+   * character faces the camera or away from it symmetrically), so no
+   * direction-specific rule was specified — draw order there simply
+   * preserves array order (Right Hand, then Left Hand), matching prior
+   * behavior. If a specific convention is wanted for DOWN/UP later,
+   * this is the one function to change.
+   *
+   * @param {{hand: 'right'|'left'}[]} overlays
+   * @param {number} dir — RPG Maker direction (2/4/6/8)
+   * @returns {Array} same entries, ordered back-to-front for this dir
+   */
+  function _getDrawOrder(overlays, dir) {
+    if (dir === 6) { // facing RIGHT: Right Hand in front → drawn last
+      return [...overlays].sort((a, b) =>
+        (a.hand === 'right' ? 1 : 0) - (b.hand === 'right' ? 1 : 0)
+      );
+    }
+    if (dir === 4) { // facing LEFT: Left Hand in front → drawn last
+      return [...overlays].sort((a, b) =>
+        (a.hand === 'left' ? 1 : 0) - (b.hand === 'left' ? 1 : 0)
+      );
+    }
+    // DOWN (2) / UP (8): no specified rule — preserve given order
+    return overlays;
+  }
+
+  /**
+   * Draw a bitmap rotated around its own center, falling back to a
+   * plain (unrotated) blt when angle is 0 — the overwhelming majority
+   * of draws, since most frames won't need rotation. This keeps the
+   * zero-rotation path exactly as fast and simple as before.
+   *
+   * RPG Maker MZ's Bitmap.blt() has no rotation support at all, so
+   * rotated draws go directly through the Canvas 2D context Bitmap
+   * already maintains internally. This is defensive: if the runtime's
+   * Bitmap doesn't expose what's expected (engine version differences,
+   * WebGL-only internals, etc.), it silently falls back to an
+   * unrotated draw rather than throwing — position still works even
+   * if rotation can't be applied.
+   *
+   * Angle convention: degrees, clockwise-positive, matching Canvas 2D's
+   * own rotate() convention (screen Y axis points down).
+   *
+   * Called only during composite BUILD (equipment change), never during
+   * normal gameplay rendering — the Canvas API cost here is paid once
+   * per equipment change, not per frame.
+   *
+   * @param {Bitmap} out     — destination bitmap being composited
+   * @param {Bitmap} source  — overlay bitmap to draw
+   * @param {number} sx, sy, sw, sh — source rectangle (always 0,0,drawW,drawH here)
+   * @param {number} dx, dy, dw, dh — destination rectangle
+   * @param {number} angleDeg — rotation in degrees, 0 = no rotation
+   */
+  function _bltRotated(out, source, sx, sy, sw, sh, dx, dy, dw, dh, angleDeg) {
+    if (!angleDeg) {
+      out.blt(source, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+
+    const ctx = out._context;
+    const srcCanvas = source._canvas ?? source._image;
+    if (!ctx || !srcCanvas) {
+      // Can't safely rotate — fall back so position still applies.
+      out.blt(source, sx, sy, sw, sh, dx, dy, dw, dh);
+      return;
+    }
+
+    const cx = dx + dw / 2;
+    const cy = dy + dh / 2;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(angleDeg * Math.PI / 180);
+    ctx.drawImage(srcCanvas, sx, sy, sw, sh, -dw / 2, -dh / 2, dw, dh);
+    ctx.restore();
+
+    // blt() triggers this internally; we must do it ourselves since we
+    // bypassed blt() for the rotated path.
+    out._baseTexture?.update();
+  }
+
+  /**
    * Composite body + overlays into a single bitmap.
    *
    * @param {Bitmap} bodyBmp
-   * @param {{def: Object, bitmapsByDir: Map<number, Bitmap|null>}[]} overlays
+   * @param {{def: Object, hand: 'right'|'left', bitmapsByDir: Map<number, Bitmap|null>}[]} overlays
+   * @param {number} [frameCount] — frames per direction row, defaults to
+   *                                3 (RPG Maker Walk standard). A Guard
+   *                                or Attack BodyMotion may register a
+   *                                different frame count.
+   * @param {string} [pose]       — which frameOffsets sub-table to read
+   *                                from (see resolveOffset), defaults
+   *                                to 'walk'.
    * @returns {Bitmap}
    */
-  function _compositeSheet(bodyBmp, overlays) {
+  function _compositeSheet(bodyBmp, overlays, frameCount = 3, pose = 'walk') {
     const sw = bodyBmp.width;
     const sh = bodyBmp.height;
     const out = new Bitmap(sw, sh);
@@ -499,33 +756,37 @@ const SpriteLayer = (() => {
     // RPG Maker MZ character sheet dimensions:
     //   - Sheet contains 4 characters (2×2 grid) if filename starts with '!'
     //   - OR a single character (standard). We handle single character only.
-    //   - Each character = 3 frames wide, 4 directions tall
-    //   - cellW = sw/3,  cellH = sh/4
-    const cellW = Math.floor(sw / 3);
+    //   - Each character = frameCount frames wide, 4 directions tall
+    //   - cellW = sw/frameCount,  cellH = sh/4
+    const cellW = Math.floor(sw / frameCount);
     const cellH = Math.floor(sh / 4);
 
     for (const dir of ALL_DIRS) {
       const row = DIR_ROW[dir];
       const oy  = row * cellH;
 
-      for (const overlay of overlays) {
+      // Direction-aware z-order: the arm closer to the camera draws
+      // on top when facing sideways (see _getDrawOrder above).
+      const drawOrder = _getDrawOrder(overlays, dir);
+
+      for (const overlay of drawOrder) {
         const layerBmp = overlay.bitmapsByDir.get(dir);
         if (!layerBmp || !layerBmp.isReady()) continue;
 
-        const offset = resolveOffset(overlay.def, dir);
-        const ox     = offset.x;
-        const oy2    = offset.y;
+        const drawW = Math.min(layerBmp.width,  cellW);
+        const drawH = Math.min(layerBmp.height, cellH);
 
-        // Draw the overlay image into all 3 animation frames of this row.
-        // The overlay image is a single static image (not a sheet), so we
-        // draw it at the same pixel position in all 3 frame columns.
-        for (let frame = 0; frame < 3; frame++) {
-          const destX = frame * cellW + ox;
-          const destY = oy + oy2;
-          // Clamp draw dimensions to cell bounds
-          const drawW = Math.min(layerBmp.width,  cellW);
-          const drawH = Math.min(layerBmp.height, cellH);
-          out.blt(layerBmp, 0, 0, drawW, drawH, destX, destY);
+        // Draw the overlay image into all frames of this row (frame
+        // count varies by pose — a Guard BodyMotion might be 1-2
+        // frames where Walk is 3). Each frame gets its OWN offset AND
+        // angle — falls back to the direction-level values if
+        // frameOffsets wasn't specified for this pose/overlay, so
+        // existing EquipmentOverlays.js entries keep working unchanged.
+        for (let frame = 0; frame < frameCount; frame++) {
+          const offset = resolveOffset(overlay.def, dir, frame, pose);
+          const destX  = frame * cellW + offset.x;
+          const destY  = oy + offset.y;
+          _bltRotated(out, layerBmp, 0, 0, drawW, drawH, destX, destY, drawW, drawH, offset.angle);
         }
       }
     }
@@ -538,38 +799,57 @@ const SpriteLayer = (() => {
   //===========================================================================
 
   /**
-   * Build the composite bitmap for an actor asynchronously.
+   * Build the composite bitmap for an actor + pose asynchronously.
    * Stores the result in cache and calls onComplete when done.
    * No-ops if already cached or already building.
    *
+   * If no BodyMotion is registered for the requested pose, silently
+   * builds 'walk' instead (see _resolveEffectivePose) — the composite
+   * that results is IDENTICAL to what a plain walk build would have
+   * produced, so requesting an unregistered pose is always safe and
+   * never a wasted/broken build.
+   *
    * @param {Game_Actor} actor
-   * @param {Function} [onComplete]   called with (bitmap, key) on completion
+   * @param {string} [pose]            — defaults to 'walk'
+   * @param {Function} [onComplete]    — called with (bitmap, key) on completion
    */
-  function build(actor, onComplete) {
-    const key = _buildKey(actor);
+  function build(actor, pose = 'walk', onComplete) {
+    const effectivePose = _resolveEffectivePose(actor, pose);
+    const key = _buildKey(actor, effectivePose);
+    const buildToken = `${actor.actorId()}_${effectivePose}`;
 
     if (_cache.has(key)) {
       onComplete?.(_cache.get(key), key);
       return;
     }
 
-    if (_building.has(actor.actorId())) return;
-    _building.add(actor.actorId());
+    if (_building.has(buildToken)) return;
+    _building.add(buildToken);
 
     _log(`Build started: ${key}`);
 
-    const bodyName   = actor.characterName();
-    const bodyBmp    = ImageManager.loadCharacter(bodyName);
+    const bodyMotion = _getBodyMotion(actor, effectivePose);
+    const bodyName    = bodyMotion?.characterName  ?? actor.characterName();
+    const bodyIndex   = bodyMotion?.characterIndex ?? actor.characterIndex();
+    const frameCount  = bodyMotion?.frameCount     ?? 3;
+
+    const bodyBmp = ImageManager.loadCharacter(bodyName);
     if (!bodyBmp) {
-      _building.delete(actor.actorId());
+      _building.delete(buildToken);
       return;
     }
 
     // Resolve overlay image filenames per direction and load them.
     // Each overlay type routes to its own img/equipment/ subfolder.
+    // Explicitly tagged with 'hand' (not just array position) so
+    // direction-aware z-order sorting in _compositeSheet can identify
+    // which entry is which regardless of which hands are occupied.
     const rightHandEntry = _getActorRightHandOverlay(actor);
     const leftHandEntry  = _getActorLeftHandOverlay(actor);
-    const overlayEntries = [rightHandEntry, leftHandEntry].filter(Boolean);
+    const overlayEntries = [
+      rightHandEntry ? { ...rightHandEntry, hand: 'right' } : null,
+      leftHandEntry  ? { ...leftHandEntry,  hand: 'left'  } : null,
+    ].filter(Boolean);
 
     // For each overlay, load the unique images it needs
     const resolvedOverlays = overlayEntries.map(entry => {
@@ -593,7 +873,7 @@ const SpriteLayer = (() => {
         bitmapsByDir.set(dir, loaded.get(filename));
       }
 
-      return { def: entry.def, bitmapsByDir, loaded };
+      return { def: entry.def, hand: entry.hand, bitmapsByDir, loaded };
     });
 
     // Collect all unique bitmaps to wait for
@@ -605,21 +885,23 @@ const SpriteLayer = (() => {
     }
 
     _whenAllLoaded(allBitmaps, () => {
-      // Guard: key may have changed if equipment changed during async load
-      const currentKey = _buildKey(actor);
+      // Guard: key may have changed if equipment/pose changed during
+      // async load
+      const currentEffectivePose = _resolveEffectivePose(actor, pose);
+      const currentKey = _buildKey(actor, currentEffectivePose);
       if (currentKey !== key) {
         _log(`Build discarded (key changed mid-load): ${key}`);
-        _building.delete(actor.actorId());
-        // Kick off a new build for the current equipment
-        build(actor, onComplete);
+        _building.delete(buildToken);
+        // Kick off a new build for the current equipment/pose
+        build(actor, pose, onComplete);
         return;
       }
 
-      const composite = _compositeSheet(bodyBmp, resolvedOverlays);
+      const composite = _compositeSheet(bodyBmp, resolvedOverlays, frameCount, effectivePose);
       _cache.set(key, composite);
-      _building.delete(actor.actorId());
+      _building.delete(buildToken);
 
-      _log(`Build complete: ${key} (${composite.width}×${composite.height})`);
+      _log(`Build complete: ${key} (${composite.width}×${composite.height}, ${frameCount} frames)`);
       onComplete?.(composite, key);
     });
   }
@@ -631,6 +913,61 @@ const SpriteLayer = (() => {
   // updateFrame is intentionally unchanged — RPG Maker cuts animation
   // frames from whatever bitmap is set, and our composite has the same
   // layout as the original sheet.
+
+  /**
+   * How many frames the Attack pose stays visible after an attack fires.
+   *
+   * Deliberately SEPARATE from ABS_Battle's ATTACK_COOLDOWN_FRAMES (20).
+   * Cooldown is a balance value ("how soon can you swing again"), not an
+   * animation length — reading the full cooldown would mean the attack
+   * pose lingers the entire time, and any future cooldown rebalance
+   * would silently change animation timing too. Keeping this local
+   * decouples the two: tune combat feel and animation length
+   * independently.
+   *
+   * Must not exceed ATTACK_COOLDOWN_FRAMES, or the pose would still be
+   * showing when the next attack becomes available.
+   */
+  const ATTACK_POSE_FRAMES = 12;
+
+  /**
+   * Determine which pose this map character should currently render.
+   * Only $gamePlayer's sprite is checked against combat state — Guard
+   * and Attack are player-driven ABS states; followers and events have
+   * no equivalent tracking of their own yet.
+   *
+   * Priority when multiple states could apply: Guard beats Attack.
+   * Guard is a deliberate held stance the player is actively
+   * maintaining, so it should visually win over the tail end of a
+   * previous swing's recovery frames.
+   *
+   * Defensive: works whether or not ABS_Battle is loaded at all, so
+   * ABS_SpriteLayer never hard-depends on it. Absence of ABS.Battle,
+   * or an inactive combat state, both simply mean 'walk'.
+   *
+   * @param {Game_Character} char — this._character from Sprite_Character
+   * @returns {string} pose key: 'walk' | 'guard' | 'attack'
+   */
+  function _resolveCurrentPose(char) {
+    if (char !== $gamePlayer) return 'walk';
+    if (typeof ABS === 'undefined' || !ABS.Battle) return 'walk';
+
+    // Guard wins over attack recovery (see priority note above)
+    if (ABS.Battle.guardState && ABS.Battle.guardState !== 'none') {
+      return 'guard';
+    }
+
+    // Attack: only during the opening portion of the cooldown window.
+    // attackCooldown counts DOWN from its max, so "recently attacked"
+    // means the remaining value is still near that max.
+    const cooldown = ABS.Battle.attackCooldown ?? 0;
+    const cooldownMax = ABS.Battle.attackCooldownMax ?? 20;
+    if (cooldown > 0 && cooldown > cooldownMax - ATTACK_POSE_FRAMES) {
+      return 'attack';
+    }
+
+    return 'walk';
+  }
 
   const _Sprite_Character_updateBitmap = Sprite_Character.prototype.updateBitmap;
   Sprite_Character.prototype.updateBitmap = function () {
@@ -653,7 +990,8 @@ const SpriteLayer = (() => {
     }
     if (!actor) return;
 
-    const cached = getCached(actor);
+    const pose   = _resolveCurrentPose(char);
+    const cached = getCached(actor, pose);
     if (cached) {
       // Use pre-composited bitmap — no recomposition this frame
       if (this.bitmap !== cached) {
@@ -661,7 +999,7 @@ const SpriteLayer = (() => {
       }
     } else {
       // Cache miss: build async, show body-only in the meantime
-      build(actor, () => {
+      build(actor, pose, () => {
         // Invalidate Sprite_Character's internal name cache so it
         // picks up the new bitmap on the next updateBitmap call
         this._characterName = '';
@@ -675,33 +1013,26 @@ const SpriteLayer = (() => {
 
   const _Game_Actor_changeEquip = Game_Actor.prototype.changeEquip;
   Game_Actor.prototype.changeEquip = function (slotId, item) {
-    const oldKey = _buildKey(this);
+    const oldKey = _buildKey(this, 'walk');
     _Game_Actor_changeEquip.call(this, slotId, item);
-    const newKey = _buildKey(this);
+    const newKey = _buildKey(this, 'walk');
     if (oldKey !== newKey) {
-      // Destroy old cache entry, start building the new one
-      if (_cache.has(oldKey)) {
-        _cache.get(oldKey)?.destroy?.();
-        _cache.delete(oldKey);
-      }
-      _building.delete(this.actorId());
-      build(this);
+      // Invalidate every cached pose, not just walk — a cached guard
+      // composite would otherwise keep showing stale equipment.
+      _invalidateAllPosesForActor(this);
+      build(this, 'walk');
       _log(`Equipment changed → rebuild triggered. Old: ${oldKey}`);
     }
   };
 
   const _Game_Actor_forceChangeEquip = Game_Actor.prototype.forceChangeEquip;
   Game_Actor.prototype.forceChangeEquip = function (slotId, item) {
-    const oldKey = _buildKey(this);
+    const oldKey = _buildKey(this, 'walk');
     _Game_Actor_forceChangeEquip.call(this, slotId, item);
-    const newKey = _buildKey(this);
+    const newKey = _buildKey(this, 'walk');
     if (oldKey !== newKey) {
-      if (_cache.has(oldKey)) {
-        _cache.get(oldKey)?.destroy?.();
-        _cache.delete(oldKey);
-      }
-      _building.delete(this.actorId());
-      build(this);
+      _invalidateAllPosesForActor(this);
+      build(this, 'walk');
     }
   };
 
@@ -737,6 +1068,32 @@ const SpriteLayer = (() => {
       if (_building.size) {
         console.log(`  Building: [${[..._building].join(', ')}]`);
       }
+      if (_bodyMotionRegistry.size) {
+        console.log(`[SpriteLayer] Registered Body Motions:`);
+        for (const motion of _bodyMotionRegistry.values()) {
+          console.log(`  actor ${motion.actorId} pose="${motion.pose}" -> ${motion.characterName} (${motion.frameCount} frames)`);
+        }
+      } else {
+        console.log(`[SpriteLayer] No Body Motions registered (all poses fall back to walk).`);
+      }
+    },
+    /**
+     * Inspect the current pose/cache state for a specific actor —
+     * call from console: SpriteLayer.Debug.inspectActor($gameParty.leader())
+     * @param {Game_Actor} actor
+     */
+    inspectActor(actor) {
+      if (!actor) { console.log('[SpriteLayer] No actor provided.'); return; }
+      console.group(`[SpriteLayer] Actor #${actor.actorId?.()}`);
+      const currentPose = _resolveCurrentPose($gamePlayer); // assumes player leader for now
+      console.log('Current resolved pose (as player):', currentPose);
+      for (const pose of ['walk', 'guard', 'attack']) {
+        const effective = _resolveEffectivePose(actor, pose);
+        const key    = _buildKey(actor, effective);
+        const cached = getCached(actor, effective);
+        console.log(`  requested="${pose}" -> effective="${effective}" | cached=${cached !== null} | key="${key}"`);
+      }
+      console.groupEnd();
     },
   };
 
@@ -750,6 +1107,9 @@ const SpriteLayer = (() => {
     // Registry
     registerOverlay,
     getOverlay,
+
+    // Body Motion registry — alternate full-body sheets per (actor, pose)
+    registerBodyMotion,
 
     /**
      * Load a centralized overlay configuration table.
