@@ -937,6 +937,11 @@ ABS.Battle = (() => {
     get dashActive()    { return _dashActive; },
     get odActive()      { return _odActive; },
     get attackCooldown(){ return _attackCooldown; },
+    // Exposed so consumers (e.g. ABS_SpriteLayer's attack-pose timing)
+    // can compute how long ago an attack fired without hardcoding this
+    // balance constant on their side and silently drifting out of sync
+    // when it's retuned.
+    get attackCooldownMax() { return ATTACK_COOLDOWN_FRAMES; },
 
     // Called by ABS_AI to fire enemy projectiles
     launchProjectile,
