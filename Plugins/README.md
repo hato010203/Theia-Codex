@@ -2,7 +2,7 @@
 
 This directory is the current source snapshot of Theia's RPG Maker MZ plugins.
 
-- Source snapshot: 2026-08-31
+- Source snapshot: 2026-12-01
 - Runtime target: RPG Maker MZ
 - Excluded deliberately: `MyABS.js` — superseded prototype; not part of the active ABS stack.
 - Scope: plugin source and its operating contract. World, gameplay, and historical decisions belong in the repository's top-level documentation.
@@ -39,6 +39,8 @@ ABS_Core
   └─ Senses → AI
   └─ Character + Battle events → HUD
 EquipmentManager → SpriteLayer ← EquipmentOverlays
+                       ↑
+             optional player pose state from Battle
 ```
 
 ### Hand-socket and profile rules
@@ -66,7 +68,7 @@ EquipmentManager → SpriteLayer ← EquipmentOverlays
 | `ABS_CombatResolver.js` | Data-driven equipment + grip → cached Combat Profile, including style, guard behavior, and available skill trees. | Core, EquipmentManager, Character | Active; configured by CombatStyles. |
 | `CombatStyles.js` | Combat Style mapping table. | CombatResolver | Content/configuration source of truth for named styles. |
 | `ABS_AnimationResolver.js` | Combat Profile + optional body type / learned skills → cached Animation Profile. | Core, CombatResolver | Defaults safely to COMMON assets; body/progression systems remain external inputs. |
-| `ABS_SpriteLayer.js` | Cached composition of the body spritesheet with hand-held equipment overlays. | Core, EquipmentManager | Phase 1 architecture: Body + equipment overlays; normal movement never recomposes. |
+| `ABS_SpriteLayer.js` | Per-pose cached composition of body sheets and hand-held equipment overlays; resolves walk/guard/attack for the player. | Core, EquipmentManager; reads Battle state when available | Actor-specific Guard/Attack body sheets; missing poses fall back to Walk. Supports per-frame overlay offsets and rotation. AnimationProfile socketLayout is not connected yet. |
 | `EquipmentOverlays.js` | Item-ID keyed visual-overlay definitions and asset-folder routing. | SpriteLayer | Configuration source of truth for weapon/shield art. |
 | `ABS_ParallaxZoomFix.js` | Companion-sprite fix for parallax gaps during camera zoom-out. | — | Independent utility; defaults to single-image rendering for painted backdrops. |
 
@@ -87,12 +89,20 @@ EquipmentManager → SpriteLayer ← EquipmentOverlays
 - Shields are Weapons-database entries. The `shields` configuration group only selects the visual asset folder; it does not change database category.
 - Sprite Layer resolves physical Right/Left sockets through EquipmentManager. It never infers an item from Primary/Support role.
 
+## Body motion and overlay tuning
+
+- Register an actor-specific body sheet for a pose with `SpriteLayer.registerBodyMotion(actorId, 'guard'|'attack', { characterName, characterIndex?, frameCount? })`.
+- Walk always uses the actor's normal character sheet. If Guard or Attack has no registered body sheet, that pose safely falls back to Walk.
+- The player sprite selects Guard while guarding and Attack during the opening 12 frames of the attack cooldown; Guard has priority. Followers and map events use Walk because they do not yet have per-entity combat pose state.
+- Overlay definitions can use `frameOffsets[pose][direction][frameIndex]` with `x`, `y`, and `angle`. Missing fields fall back independently to the per-direction `offsetDownX/Y/Angle` style values. Rotation is clockwise in degrees.
+- Composite cache entries are pose-specific. Equipment changes invalidate all cached poses for that actor.
+
 ## Current integration status
 
-The current source implements the hand-socket, Combat Profile, and Animation Profile layers. The next work is integration and in-engine verification, not first-time implementation.
+The current source implements the hand-socket, Combat Profile, and Animation Profile layers. Work is now focused on integration and in-engine verification.
 
 - `ABS_EquipmentManager`, Character grip handling, `ABS_CombatResolver`, `CombatStyles`, and `ABS_AnimationResolver` are implemented.
-- `ABS_SpriteLayer` is intentionally a Phase 1 proof of concept. It currently reads EquipmentManager's anatomical hand sockets and builds a cached body-plus-overlay composite.
+- `ABS_SpriteLayer` resolves player Walk/Guard/Attack poses and builds cached composites per pose. It supports actor-specific Guard/Attack body sheets and per-frame overlay transforms.
 - Sprite Layer does **not yet** consume `AnimationProfile.socketLayout`. That connection remains an explicit integration task before the visual pipeline can be considered complete.
 - Existing direct `actor.weapons()` gameplay reads have been migrated; remaining occurrences in active plugins are explanatory comments only.
 
