@@ -818,6 +818,26 @@ ABS.Character = (() => {
   }
 
   //===========================================================================
+  // STAMINA RESTORE
+  //===========================================================================
+  /**
+   * Restore stamina (capped at max). Used by passive or refund effects.
+   * @param {Object} actorData
+   * @param {number} amount
+   * @returns {number} stamina actually gained
+   */
+  function restoreStamina(actorData, amount) {
+    if (!actorData || actorData.type !== 'actor' || amount <= 0) return 0;
+    const before = actorData.stamina;
+    actorData.stamina = ABS.Math2.clamp(actorData.stamina + amount, 0, actorData.maxStamina);
+    const gained = actorData.stamina - before;
+    if (gained > 0) {
+      ABS.emit('character:staminaChanged', actorData.id, actorData.stamina, actorData.maxStamina);
+    }
+    return gained;
+  }
+
+  //===========================================================================
   // PER-FRAME UPDATE
   //===========================================================================
   // Call once per frame from Scene_Map.update (or ABS_Battle's update hook).
@@ -965,6 +985,7 @@ ABS.Character = (() => {
 
     // Stamina
     consumeStamina,
+    restoreStamina,
     regenStamina,
     staminaRatio,
     STAMINA_MAX_DEFAULT,
