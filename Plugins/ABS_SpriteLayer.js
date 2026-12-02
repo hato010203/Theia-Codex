@@ -952,6 +952,9 @@ const SpriteLayer = (() => {
     if (char !== $gamePlayer) return 'walk';
     if (typeof ABS === 'undefined' || !ABS.Battle) return 'walk';
 
+    // Exhausted: breathing pose, highest priority (no other action is possible)
+    if (ABS.Battle.isExhausted) return 'exhausted';
+
     // Guard wins over attack recovery (see priority note above)
     if (ABS.Battle.guardState && ABS.Battle.guardState !== 'none') {
       return 'guard';
@@ -990,7 +993,10 @@ const SpriteLayer = (() => {
     }
     if (!actor) return;
 
-    const pose   = _resolveCurrentPose(char);
+    // Look up the EFFECTIVE pose: build() stores the composite under the
+    // effective key, so looking up the requested pose would miss forever
+    // whenever no BodyMotion is registered (guard/attack before art exists).
+    const pose   = _resolveEffectivePose(actor, _resolveCurrentPose(char));
     const cached = getCached(actor, pose);
     if (cached) {
       // Use pre-composited bitmap — no recomposition this frame
@@ -998,12 +1004,11 @@ const SpriteLayer = (() => {
         this.bitmap = cached;
       }
     } else {
-      // Cache miss: build async, show body-only in the meantime
-      build(actor, pose, () => {
-        // Invalidate Sprite_Character's internal name cache so it
-        // picks up the new bitmap on the next updateBitmap call
-        this._characterName = '';
-      });
+      // Cache miss: build async, body-only shown in the meantime.
+      // Do NOT clear this._characterName here: an empty name makes
+      // Sprite_Character.isEmptyCharacter() true, which sets visible=false
+      // every frame (rmmz_sprites.js updateVisibility).
+      build(actor, pose);
     }
   };
 
