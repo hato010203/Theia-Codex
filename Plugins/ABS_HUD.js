@@ -87,14 +87,15 @@ ABS.HUD = (() => {
   const HP_BAR_BOTTOM_MARGIN  = 36;   // px from screen bottom
   const HP_BAR_LEVEL_GAP      = 12;   // px between level label and bar
 
-  // SP Arc (stamina)
-  const SP_ARC_RADIUS         = 90;   // large radius → shallow curve
-  const SP_ARC_THICKNESS      = 5;    // stroke width
-  const SP_ARC_MAX_HALF_ANGLE = 0.5;  // radians at 100% SP
-  const SP_ARC_Y_OFFSET       = 6;    // px below player feet anchor
-  const SP_ARC_FADE_SPEED     = 18;   // opacity units/frame
-  const SP_ARC_BITMAP_W       = 110;  // px
-  const SP_ARC_BITMAP_H       = 26;   // px
+  // SP Ring (stamina): small circular gauge at the character's upper left.
+  // Remaining stamina is coloured by tier; consumed stamina is black.
+  const SP_RING_SIZE           = 36;      // bitmap px (square)
+  const SP_RING_RADIUS         = 12;      // px
+  const SP_RING_THICKNESS      = 4;       // px
+  const SP_RING_OFFSET_X       = -48;     // px from the feet anchor: left of the shield, clear of the body
+  const SP_RING_OFFSET_Y       = -96;     // px from the feet anchor: above the head, upper left
+  const SP_RING_CONSUMED_COLOR = '#000000';
+  const SP_ARC_FADE_SPEED      = 18;      // opacity units/frame
 
   // OD Star
   const OD_STAR_SIZE          = 48;   // px (bounding box)
@@ -116,11 +117,20 @@ ABS.HUD = (() => {
   const ALERT_POPUP_VY        = -0.4;
   const ALERT_POPUP_RISE_TIME = 20;
 
-  // SP arc colors
-  const SP_COLORS = [
-    0x00e5ff, 0x00ffaa, 0x66ff00, 0xffff00, 0xffaa00, 0xff5500,
-    0xff00ff, 0xcc00ff, 0x8800ff, 0x0055ff, 0x00ffff, 0xff0066,
-  ];
+  // SP arc colour tiers by remaining stamina ratio; grey while exhausted
+  const SP_COLOR_GREEN  = '#33ff55'; // 100% - 51%
+  const SP_COLOR_YELLOW = '#ffd633'; // 50% - 21%
+  const SP_COLOR_ORANGE = '#ff8a1f'; // 20% - 11%
+  const SP_COLOR_RED    = '#ff3030'; // 10% and below
+  const SP_COLOR_GREY   = '#8a8a8a'; // exhausted
+
+  function _spColor(ratio, exhausted) {
+    if (exhausted)   return SP_COLOR_GREY;
+    if (ratio > 0.5) return SP_COLOR_GREEN;
+    if (ratio > 0.2) return SP_COLOR_YELLOW;
+    if (ratio > 0.1) return SP_COLOR_ORANGE;
+    return SP_COLOR_RED;
+  }
 
   //===========================================================================
   // HELPERS
@@ -287,41 +297,46 @@ ABS.HUD = (() => {
   // World-space sprite on Spriteset_Map. Follows the active character.
   //===========================================================================
 
-  function _redrawSpArc(sprite, ratio, colorIndex) {
+  // Circular stamina gauge. Full ring = consumed (black), remaining arc
+  // drawn clockwise from 12 o'clock in the tier colour.
+  function _redrawSpArc(sprite, ratio, color) {
     const bitmap = sprite.bitmap;
     bitmap.clear();
-    if (ratio <= 0) return;
-
     const ctx = bitmap.context;
-    const cx  = SP_ARC_BITMAP_W / 2;
-    // Circle center above bitmap top → only bottom sliver (shallow smile) visible
-    const cy  = -(SP_ARC_RADIUS - SP_ARC_BITMAP_H / 2);
+    const c   = SP_RING_SIZE / 2;
+    const r   = SP_RING_RADIUS;
+    const t   = SP_RING_THICKNESS;
 
-    const halfAngle  = SP_ARC_MAX_HALF_ANGLE * ratio;
-    const startAngle = Math.PI / 2 - halfAngle;
-    const endAngle   = Math.PI / 2 + halfAngle;
-
-    // White outline (underneath)
+    // White outline so the ring reads on dark backgrounds
     ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, SP_ARC_RADIUS, startAngle, endAngle);
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth   = SP_ARC_THICKNESS + 2;
-    ctx.lineCap     = 'round';
+    ctx.arc(c, c, r, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.lineWidth   = t + 3;
     ctx.stroke();
     ctx.restore();
 
-    // Colored fill on top
-    const color = '#' + SP_COLORS[colorIndex % SP_COLORS.length]
-      .toString(16).padStart(6, '0');
+    // Full ring in the consumed colour (black)
     ctx.save();
     ctx.beginPath();
-    ctx.arc(cx, cy, SP_ARC_RADIUS, startAngle, endAngle);
-    ctx.strokeStyle = color;
-    ctx.lineWidth   = SP_ARC_THICKNESS;
-    ctx.lineCap     = 'round';
+    ctx.arc(c, c, r, 0, Math.PI * 2);
+    ctx.strokeStyle = SP_RING_CONSUMED_COLOR;
+    ctx.lineWidth   = t;
     ctx.stroke();
     ctx.restore();
+
+    // Remaining stamina, clockwise from 12 o'clock
+    if (ratio > 0) {
+      const start = -Math.PI / 2;
+      const end   = start + Math.PI * 2 * Math.min(1, ratio);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(c, c, r, start, end);
+      ctx.strokeStyle = color;
+      ctx.lineWidth   = t;
+      ctx.stroke();
+      ctx.restore();
+    }
 
     bitmap.baseTexture.update();
   }
@@ -339,7 +354,7 @@ ABS.HUD = (() => {
     if (!spriteset._absSpArcSprite && ratio >= 1) return;
 
     if (!spriteset._absSpArcSprite) {
-      const sprite = new Sprite(new Bitmap(SP_ARC_BITMAP_W, SP_ARC_BITMAP_H));
+      const sprite = new Sprite(new Bitmap(SP_RING_SIZE, SP_RING_SIZE));
       sprite.anchor.x = 0.5;
       sprite.anchor.y = 0.5;
       sprite.opacity  = 0;
@@ -351,21 +366,24 @@ ABS.HUD = (() => {
 
     const sprite = spriteset._absSpArcSprite;
 
-    // Redraw when ratio changes meaningfully
-    if (Math.abs(ratio - sprite._absLastRatio) > 0.002) {
-      // Cycle color as SP changes (Sandevistan-style)
-      if (ratio < sprite._absLastRatio) sprite._absColorIndex++;
-      _redrawSpArc(sprite, ratio, sprite._absColorIndex);
+    // Exhausted: grey gauge
+    const exhausted = ABS.Battle.isExhausted;
+    const color     = _spColor(ratio, exhausted);
+
+    // Redraw when the length or the colour tier changes
+    if (Math.abs(ratio - sprite._absLastRatio) > 0.002 || color !== sprite._absLastColor) {
+      _redrawSpArc(sprite, ratio, color);
       sprite._absLastRatio = ratio;
+      sprite._absLastColor = color;
     }
 
-    // Position below active player's feet
+    // Upper-left of the active player, clear of the body
     const playerSpr = spriteset._characterSprites?.find(
       s => s._character === $gamePlayer
     );
     if (playerSpr) {
-      sprite.x = playerSpr.x;
-      sprite.y = playerSpr.y + SP_ARC_Y_OFFSET;
+      sprite.x = playerSpr.x + SP_RING_OFFSET_X;
+      sprite.y = playerSpr.y + SP_RING_OFFSET_Y;
     }
 
     // Fade in when SP < 100%, fade out when back to full
@@ -682,7 +700,9 @@ ABS.HUD = (() => {
     _Spriteset_Map_update.call(this);
 
     // Tick popups (damage numbers + alert text)
-    for (let i = this._absPopups.length - 1; i >= 0; i--) {
+    // Time stop freezes popups: an empty loop range skips them
+    const popupsFrozen = ABS.TimeStop?.isFrozen?.() === true;
+    for (let i = popupsFrozen ? -1 : this._absPopups.length - 1; i >= 0; i--) {
       const s = this._absPopups[i];
       if (s._absRiseTime !== undefined) {
         if (s._absRiseTime > 0) { s.y += s._absVy; s._absRiseTime--; }
@@ -742,7 +762,8 @@ ABS.HUD = (() => {
   //===========================================================================
 
   // Trigger damage flash on HP bar when player takes damage
-  ABS.on('battle:playerDamaged', () => {
+  ABS.on('battle:playerDamaged', (damage, source, info) => {
+    if (info?.guarded) return; // guarded hits do not flash red
     const scene = SceneManager._scene;
     if (scene?._absHpBarSprite) {
       scene._absHpBarSprite._absFlash = 15;
@@ -775,7 +796,6 @@ ABS.HUD = (() => {
     HP_BAR_WIDTH,
     HP_BAR_HEIGHT,
     ENEMY_HP_VISIBLE_FRAMES,
-    SP_COLORS,
   };
 
 })();
