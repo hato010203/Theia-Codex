@@ -549,6 +549,7 @@ ABS.AI = (() => {
     }
 
     switch (data.hostility) {
+      case 'training':   break; // test dummy: fixed, never moves or attacks
       case 'aggressive': _updateAggressive(event, data); break;
       case 'passive':    _updatePassive(event, data);    break;
       case 'coward':     _updateCoward(event, data);     break;
