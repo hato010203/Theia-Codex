@@ -179,12 +179,19 @@ SpriteLayer.loadOverlayConfig({
     1: {
       mode:  SpriteLayer.OverlayMode.SINGLE,
       image: 'Axe',
-      // offsetDownX: 0, offsetDownY: 0,   // uncomment to adjust position
-      // offsetLeftX: 0, offsetLeftY: 0,
-      // offsetRightX: 0, offsetRightY: 0,
-      // offsetUpX: 0, offsetUpY: 0,
+      offsetDownX: 120, offsetDownY: 140,   // uncomment to adjust position
+      offsetLeftX: 120, offsetLeftY: 140,
+      offsetRightX: 120, offsetRightY: 140,
+      offsetUpX: 120, offsetUpY: 140,
+        frameOffsets: {
+          walk: {
+            right: [ {x:30,y:30,angle:0}, {x:33,y:28,angle:10}, {x:27,y:32,angle:-10} ],  // 프레임 0,1,2 //
+            down:  [ {x:30,y:30,angle:0}, {x:33,y:28,angle:10}, {x:27,y:32,angle:-10} ],
+            left:  [ {x:30,y:30,angle:0}, {x:33,y:28,angle:10}, {x:27,y:32,angle:-10} ],
+            up:    [ {x:30,y:30,angle:0}, {x:33,y:28,angle:10}, {x:27,y:32,angle:-10} ],
+          }
+        },
     },
-
     // 2: {
     //   mode:  SpriteLayer.OverlayMode.SINGLE,
     //   image: 'Sword',
@@ -214,6 +221,10 @@ SpriteLayer.loadOverlayConfig({
       mode:       SpriteLayer.OverlayMode.FRONT_BACK,
       frontImage: 'Shield_Front',
       backImage:  'Shield_Back',
+      offsetDownX: 10, offsetDownY: 20,   // uncomment to adjust position
+      offsetLeftX: 10, offsetLeftY: 20,
+      offsetRightX: 10, offsetRightY: 20,
+      offsetUpX: 10, offsetUpY: 20,
     },
 
     // 4: {
