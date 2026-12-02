@@ -109,10 +109,50 @@ ABS.Battle = (() => {
   const ATTACK_COOLDOWN_FRAMES    = 20;
   const PLAYER_IFRAME_FRAMES      = 60;   // after taking damage
   const JUST_GUARD_FRAMES         = 10;
-  const GUARD_COOLDOWN_FRAMES     = 30;
+  const GUARD_COOLDOWN_FRAMES     = 45;   // 0.75s before the next guard may start
   const STAGGER_ENEMY_FRAMES      = 60;   // enemy stagger from Just Guard parry
   const JUMP_DISTANCE             = 2;    // tiles
   const JUMP_IFRAME_FRAMES        = 20;
+  const GUARD_HOLD_STAMINA_PER_SEC = 15;  // continuous drain while Held Guard is active (regen 10/s offsets part of it)
+  const GUARD_MIN_STAMINA_RATIO    = 0.05; // guard can only start at >= 5% stamina
+  const GUARD_HIT_STAMINA_PER_HP   = 2;    // held-guard hit: stamina lost per HP of damage taken (tuning)
+  const JUST_GUARD_STAMINA_REFUND  = 20;   // passive-only: stamina refunded on a melee Just Guard parry
+  const EXHAUSTED_STATE_ID         = 3;    // database State: Exhausted
+  const GUARD_BROKEN_STATE_ID      = 4;    // database State: Break (guard broken)
+  const GUARD_MIN_FRAMES           = 20;   // a guard lasts at least this long after the first press
+  const ATTACK_MOTION_FRAMES       = 12;   // attack motion window for the last-ditch rule
+  const DASH_MIN_FRAMES            = 20;   // dash minimum window for the last-ditch rule
+  const GUARD_GP_PER_HIT           = 20;   // guard gauge lost per guarded hit
+  const GUARD_GP_REGEN_PER_SEC     = 10;   // guard gauge regen while not guarding
+  const GUARD_BASE_REDUCTION       = 15;   // front damage reduction % (plus guardRate notetag)
+  const GUARD_SIDE_FACTOR          = 0.5;  // side hits keep this fraction of the front reduction
+  const EXHAUSTED_VOICE_SE         = 'Exhausted_Voice'; // audio/se/ file; must be .ogg (RPG Maker looks up .ogg) or it is silent
+  const GUARD_SUCCESS_SE           = 'Parry';           // audio/se/Parry.ogg, played on every guarded hit
+  const GUARD_SHAKE_POWER          = 2;    // screen shake on a guard block (small)
+  const GUARD_SHAKE_SPEED          = 3;
+  const GUARD_SHAKE_DURATION       = 12;   // frames
+
+  // Hit stop: the world freezes for a few frames on impact (tune later)
+  const HITSTOP_PARRY_FRAMES       = 8;    // Just Guard parry or reflect
+  const HITSTOP_ATTACK_FRAMES      = 4;    // the player's attack lands
+  const HITSTOP_HURT_FRAMES        = 6;    // unguarded damage taken
+  const HITSTOP_GUARD_FRAMES       = 3;    // guarded hit
+
+  // Hit stop: freeze the world for `frames`. Ticked in update() below,
+  // and folded into ABS.TimeStop.isFrozen() so every gate honours it.
+  function hitStop(frames) {
+    _hitStopFrames = Math.max(_hitStopFrames, frames);
+  }
+
+  function isHitStopped() {
+    return _hitStopFrames > 0;
+  }
+
+  // Guard feedback: success sound + subtle screen shake
+  function _onGuardBlock() {
+    AudioManager.playSe({ name: GUARD_SUCCESS_SE, volume: 90, pitch: 100, pan: 0 });
+    $gameScreen.startShake(GUARD_SHAKE_POWER, GUARD_SHAKE_SPEED, GUARD_SHAKE_DURATION);
+  }
 
   // Dash
   const DASH_SPEED                = 7;    // _moveSpeed while X-dash active
@@ -150,6 +190,13 @@ ABS.Battle = (() => {
   let _dashActive      = false;
   let _odActive        = false;
   let _odTimer         = 0;
+  let _lastStamina     = null;  // previous frame's stamina, for 0-crossing detection
+  let _justGuardRefundEnabled = false; // toggled on by a passive skill
+  let _guardMinTimer   = 0;     // frames left in the minimum guard window
+  let _exhaustPending  = false; // stamina hit 0; exhaustion waits for the guard window
+  let _guardSustained  = false; // a passive refund keeps this guard from exhausting
+  let _actionWindow    = 0;     // frames left in the current action's minimum window
+  let _hitStopFrames   = 0;     // frames left in a hit stop (world frozen)
 
   // Per-map data (reset on map transfer)
   function _mapData() {
@@ -306,10 +353,11 @@ ABS.Battle = (() => {
   function _resolveEnemyDamage(enemyData, actor, opts = {}) {
     let dmg = Math.max(1, (enemyData.atk ?? 0) - Math.floor(actor.def / 2));
 
-    // Held guard: front-direction damage reduction
-    if (_guardState === 'held' && opts.fromFront) {
-      const reduction = ABS.Notetag.sumFromSources(actor, 'guardRate', 15, 1);
-      dmg = Math.max(1, Math.round(dmg * (1 - reduction / 100)));
+    // Held guard: direction-based reduction (front full, side reduced, rear none)
+    if (_guardState === 'held' && opts.direction && opts.direction !== 'rear') {
+      const base   = ABS.Notetag.sumFromSources(actor, 'guardRate', GUARD_BASE_REDUCTION, 1);
+      const factor = opts.direction === 'front' ? 1 : GUARD_SIDE_FACTOR;
+      dmg = Math.max(1, Math.round(dmg * (1 - (base * factor) / 100)));
     }
 
     return dmg;
@@ -382,6 +430,7 @@ ABS.Battle = (() => {
     // Stamina cost
     const actorData = ABS.Character.getActorData(actor);
     ABS.Character.consumeStamina(actorData, ABS.Character.STAMINA_COST_ATTACK);
+    _openWindow(ATTACK_MOTION_FRAMES);
 
     const dir = $gamePlayer.direction();
     const hitbox = _buildHitbox(dir);
@@ -447,6 +496,8 @@ ABS.Battle = (() => {
 
     if (!anyHit) {
       ABS.emit('battle:miss', $gamePlayer, null);
+    } else {
+      hitStop(HITSTOP_ATTACK_FRAMES);
     }
   }
 
@@ -478,6 +529,8 @@ ABS.Battle = (() => {
     _guardState     = 'just';
     _justGuardTimer = JUST_GUARD_FRAMES;
     _guardCooldown  = 0;
+    _guardMinTimer  = GUARD_MIN_FRAMES;
+    _openWindow(GUARD_MIN_FRAMES);
 
     // Snap player to tile (cancel current move)
     $gamePlayer._x     = Math.round($gamePlayer._x);
@@ -495,10 +548,13 @@ ABS.Battle = (() => {
 
   function _updateGuard() {
     if (_guardCooldown > 0) _guardCooldown--;
+    if (_guardMinTimer > 0) _guardMinTimer--;
 
     if (_guardState === 'none') {
       // Right-click pressed → enter Just Guard (if off cooldown)
-      if (ABS.Controls.rightMouseDown && _guardCooldown <= 0) {
+      if (ABS.Controls.rightMouseDown && _guardCooldown <= 0 &&
+          !ABS.Character.isIncapacitated(ABS.Character.getActorData(ABS.getLeader())) &&
+          _hasGuardStamina()) {
         // Only trigger on the exact frame the button went down
         if (ABS.Controls.has(ABS.Controls.ACTION.GUARD_START) &&
             ABS.Controls.consume(ABS.Controls.ACTION.GUARD_START)) {
@@ -514,7 +570,7 @@ ABS.Battle = (() => {
 
       _justGuardTimer--;
       if (_justGuardTimer <= 0) {
-        if (ABS.Controls.isHeld('GUARD')) {
+        if (ABS.Controls.isHeld('GUARD') || _guardMinTimer > 0) {
           _guardState = 'held';
         } else {
           _guardState = 'none';
@@ -523,7 +579,17 @@ ABS.Battle = (() => {
       }
 
     } else if (_guardState === 'held') {
-      // Guard-move stamina cost while moving
+      // Continuous hold drain: every frame the guard is held, whether or
+      // not the player is moving.
+      const holdActor = ABS.getLeader();
+      if (holdActor) {
+        ABS.Character.consumeStamina(
+          ABS.Character.getActorData(holdActor),
+          GUARD_HOLD_STAMINA_PER_SEC / 60
+        );
+      }
+
+      // Additional guard-move cost while moving
       if ($gamePlayer.isMoving()) {
         const actor = ABS.getLeader();
         if (actor) {
@@ -535,7 +601,7 @@ ABS.Battle = (() => {
         }
       }
 
-      if (!ABS.Controls.isHeld('GUARD')) {
+      if (!ABS.Controls.isHeld('GUARD') && _guardMinTimer <= 0) {
         _guardState = 'none';
         _guardCooldown = GUARD_COOLDOWN_FRAMES;
       }
@@ -564,13 +630,36 @@ ABS.Battle = (() => {
         // OD gain on Just Guard
         const ad = ABS.Character.getActorData(actor);
         ABS.Character.odOnJustGuard(ad, actor);
+        if (_justGuardRefundEnabled) {
+          ABS.Character.restoreStamina(ad, JUST_GUARD_STAMINA_REFUND);
+          _guardSustained = true;
+        }
       }
+      _onGuardBlock();
+      hitStop(HITSTOP_PARRY_FRAMES);
       return 0;
     }
 
-    // Direction check for held guard front reduction
-    const fromFront = sourceEvent ? _isAttackFromFront(sourceEvent) : false;
-    const finalDmg = _resolveEnemyDamage(sourceEnemyData ?? {}, actor, { fromFront });
+    // Direction: front and side are guarded, rear is not
+    const direction = sourceEvent ? _guardDirection(sourceEvent) : 'rear';
+    const guarded   = _guardState === 'held' && direction !== 'rear';
+    let finalDmg = _resolveEnemyDamage(sourceEnemyData ?? {}, actor, {
+      direction: guarded ? direction : null,
+    });
+
+    if (guarded) {
+      // Stamina lost in proportion to the damage taken
+      ABS.Character.consumeStamina(
+        ABS.Character.getActorData(actor),
+        finalDmg * GUARD_HIT_STAMINA_PER_HP
+      );
+      // Guard gauge: each guarded hit costs GP; empty gauge breaks the guard
+      _loseGuardGp(actor, GUARD_GP_PER_HIT);
+    }
+
+    // Damage taken scales with the database physical damage rate (sparam 6),
+    // so Break's traits and any state/equip trait apply automatically.
+    finalDmg = Math.round(finalDmg * actor.sparam(6));
 
     actor.gainHp(-finalDmg);
     _playerIFrames = PLAYER_IFRAME_FRAMES;
@@ -579,8 +668,14 @@ ABS.Battle = (() => {
     const actorData = ABS.Character.getActorData(actor);
     ABS.Character.odOnDamageTaken(actorData, actor, finalDmg);
 
-    $gameScreen.startFlash([255, 0, 0, 120], 15);
-    ABS.emit('battle:playerDamaged', finalDmg, sourceEvent);
+    if (guarded) {
+      _onGuardBlock();
+      hitStop(HITSTOP_GUARD_FRAMES);
+    } else {
+      $gameScreen.startFlash([255, 0, 0, 120], 15);
+      hitStop(HITSTOP_HURT_FRAMES);
+    }
+    ABS.emit('battle:playerDamaged', finalDmg, sourceEvent, { guarded });
 
     if (actor.hp <= 0) {
       ABS.emit('battle:playerDeath');
@@ -623,10 +718,11 @@ ABS.Battle = (() => {
   }
 
   function _updateDash() {
-    const held = ABS.Controls.isHeld('DASH');
+    const held = ABS.Controls.isHeld('DASH') && !_isExhausted();
     const guarding = _guardState !== 'none';
 
     if (held && !guarding) {
+      if (!_dashActive) _openWindow(DASH_MIN_FRAMES);
       _startDash();
       if ($gamePlayer.isMoving()) {
         _dashAftTimer--;
@@ -765,6 +861,48 @@ ABS.Battle = (() => {
     ABS.emit('battle:projectileFire', sourceEvent, proj);
   }
 
+  // Just Guard reflects ranged hits. Returns true when the caller must
+  // reverse the projectile instead of applying damage.
+  function tryReflectProjectile() {
+    if (_guardState !== 'just') return false;
+    _onGuardBlock();
+    hitStop(HITSTOP_PARRY_FRAMES);
+    ABS.emit('battle:guardReflect', $gamePlayer);
+    return true;
+  }
+
+  // Send a projectile back toward its shooter's tile
+  function _reflectProjectile(p) {
+    const src = p.sourceEvent;
+    if (!src) { p.remaining = 0; return; }
+    const dx = (src.x + 0.5) - p.x;
+    const dy = (src.y + 0.5) - p.y;
+    const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+    p.vx = (dx / dist) * PROJECTILE_SPEED;
+    p.vy = (dy / dist) * PROJECTILE_SPEED;
+    p.targetX   = src.x;
+    p.targetY   = src.y;
+    p.remaining = dist / PROJECTILE_SPEED;
+    p.reflected = true;
+  }
+
+  // A reflected projectile hits the enemy that fired it
+  function _resolveReflectedArrival(p) {
+    const ev = p.sourceEvent;
+    if (!ev || !$gameMap) return;
+    const data = _getEnemyData(ev.eventId());
+    if (!data || data.hp <= 0) return;
+    // Damage = the original shooter's ATK (p.atk, set at launch) minus its DEF
+    const damage = Math.max(1, (p.atk ?? 0) - (data.def ?? 0));
+    data.hp -= damage;
+    ABS.emit('battle:hit', $gamePlayer, ev, damage, 0);
+    if (data.hp <= 0) {
+      ev.erase();
+      if ($gameMap._absEnemyData) $gameMap._absEnemyData[ev.eventId()] = null;
+      if (_mapData()) _mapData().enemyData[ev.eventId()] = null;
+    }
+  }
+
   function _updateProjectiles() {
     const list = _getProjectiles();
     for (let i = list.length - 1; i >= 0; i--) {
@@ -774,16 +912,25 @@ ABS.Battle = (() => {
       p.remaining--;
 
       if (p.remaining <= 0) {
-        if ($gamePlayer.x === p.targetX && $gamePlayer.y === p.targetY) {
-          receiveDamage(p.atk, p.sourceData, p.sourceEvent, false);
-          if ($dataAnimations?.[IMPACT_ANIMATION_ID]) {
-            $gameTemp.requestAnimation([$gamePlayer], IMPACT_ANIMATION_ID);
-          }
+        if (p.reflected) {
+          _resolveReflectedArrival(p);
           ABS.emit('battle:projectileHit', p);
+          list.splice(i, 1);
+        } else if ($gamePlayer.x === p.targetX && $gamePlayer.y === p.targetY) {
+          if (tryReflectProjectile()) {
+            _reflectProjectile(p);   // Just Guard: send it back at the shooter
+          } else {
+            receiveDamage(p.atk, p.sourceData, p.sourceEvent, false);
+            if ($dataAnimations?.[IMPACT_ANIMATION_ID]) {
+              $gameTemp.requestAnimation([$gamePlayer], IMPACT_ANIMATION_ID);
+            }
+            ABS.emit('battle:projectileHit', p);
+            list.splice(i, 1);
+          }
         } else {
           ABS.emit('battle:projectileMiss', p);
+          list.splice(i, 1);
         }
-        list.splice(i, 1);
       }
     }
   }
@@ -823,6 +970,7 @@ ABS.Battle = (() => {
   const _Game_Player_canMove = Game_Player.prototype.canMove;
   Game_Player.prototype.canMove = function () {
     if (_guardState === 'just') return false;
+    if (ABS.Character.isMovementBlocked(ABS.Character.getActorData(ABS.getLeader()))) return false;
     return _Game_Player_canMove.call(this);
   };
 
@@ -858,14 +1006,189 @@ ABS.Battle = (() => {
   // SECTION 13 — PER-FRAME UPDATE
   //===========================================================================
 
+  //===========================================================================
+  // EXHAUSTION & STAMINA GATES
+  //===========================================================================
+  ABS.Character.registerStatus({
+    id:             'EXHAUSTED',
+    label:          'Exhausted',
+    duration:       0,
+    onApply(entity)  { _setDbState(entity, EXHAUSTED_STATE_ID, true); },
+    onExpire(entity) { _setDbState(entity, EXHAUSTED_STATE_ID, false); },
+    onRemove(entity) { _setDbState(entity, EXHAUSTED_STATE_ID, false); },
+    stackable:      false,
+    blocksActions:  true,
+    blocksMovement: true,
+  });
+
+  ABS.Character.registerStatus({
+    id:             'GUARD_BROKEN',
+    label:          'Guard Broken',
+    duration:       0,
+    stackable:      false,
+    blocksActions:  true,
+    blocksMovement: true,
+    onApply(entity)  { _setDbState(entity, GUARD_BROKEN_STATE_ID, true); },
+    onExpire(entity) { _setDbState(entity, GUARD_BROKEN_STATE_ID, false); if (entity.maxGuardGp !== undefined) entity.guardGp = entity.maxGuardGp; },
+    onRemove(entity) { _setDbState(entity, GUARD_BROKEN_STATE_ID, false); if (entity.maxGuardGp !== undefined) entity.guardGp = entity.maxGuardGp; },
+  });
+
+  // Mirror an ABS status onto the actor's database State (icons, traits)
+  function _setDbState(entity, stateId, on) {
+    const actor = $gameActors && $gameActors.actor(entity.id);
+    if (!actor) return;
+    if (on) actor.addState(stateId);
+    else    actor.removeState(stateId);
+  }
+
+  // Duration in frames: the State's min/max turn values, rolled once when applied
+  function _rollDbDuration(stateId) {
+    const s = $dataStates[stateId];
+    if (!s) return 60;
+    const min = s.minTurns ?? 0;
+    const max = Math.max(min, s.maxTurns ?? min);
+    return Math.max(1, Math.randomInt(max - min + 1) + min);
+  }
+
+  // Opens (or extends) the minimum window that delays exhaustion
+  function _openWindow(frames) {
+    _actionWindow = Math.max(_actionWindow, frames);
+  }
+
+  // Which side of the player an attack comes from: front / side / rear
+  function _guardDirection(sourceEvent) {
+    const dx = sourceEvent.x - $gamePlayer.x;
+    const dy = sourceEvent.y - $gamePlayer.y;
+    const len = Math.hypot(dx, dy);
+    if (len === 0) return 'front';
+    const v = ABS.Math2.dirToVector($gamePlayer.direction());
+    const dot = (v.x * dx + v.y * dy) / len;
+    if (dot >= 0.7)  return 'front';
+    if (dot <= -0.7) return 'rear';
+    return 'side';
+  }
+
+  // Guard gauge (GP): lazily initialised from the <guardGauge: N> notetag
+  function _guardGpData(actor) {
+    const data = ABS.Character.getActorData(actor);
+    if (data && data.guardGp === undefined) {
+      const max = ABS.Notetag.getNumber(actor.actor(), 'guardGauge', 100);
+      data.maxGuardGp = max;
+      data.guardGp    = max;
+    }
+    return data;
+  }
+
+  function _loseGuardGp(actor, amount) {
+    const data = _guardGpData(actor);
+    if (!data) return;
+    data.guardGp = Math.max(0, data.guardGp - amount);
+    if (data.guardGp <= 0) {
+      _guardState    = 'none';
+      _guardCooldown = GUARD_COOLDOWN_FRAMES;
+      ABS.Character.applyStatus(data, 'GUARD_BROKEN', _rollDbDuration(GUARD_BROKEN_STATE_ID));
+      ABS.emit('battle:guardBroken', actor);
+    }
+  }
+
+  function _regenGuardGp() {
+    if (_guardState !== 'none') return;
+    const data = ABS.Character.getActorData(ABS.getLeader());
+    if (!data || data.guardGp === undefined) return;
+    if (data.guardGp >= data.maxGuardGp) return;
+    data.guardGp = Math.min(data.maxGuardGp, data.guardGp + GUARD_GP_REGEN_PER_SEC / 60);
+  }
+
+  function _playerStamina() {
+    const data = ABS.Character.getActorData(ABS.getLeader());
+    return data ? data.stamina : null;
+  }
+
+  function _isExhausted() {
+    return ABS.Character.hasStatus(
+      ABS.Character.getActorData(ABS.getLeader()), 'EXHAUSTED'
+    );
+  }
+
+  function _hasGuardStamina() {
+    const data = ABS.Character.getActorData(ABS.getLeader());
+    return !!data && ABS.Character.staminaRatio(data) >= GUARD_MIN_STAMINA_RATIO;
+  }
+
+  function _enterExhausted() {
+    const actor = ABS.getLeader();
+    const data  = ABS.Character.getActorData(actor);
+    if (!data) return;
+
+    // Cancel the motion in progress
+    _guardState     = 'none';
+    _justGuardTimer = 0;
+    _guardCooldown  = GUARD_COOLDOWN_FRAMES;
+    _attackCooldown = 0;   // ends the Attack pose immediately
+
+    // Discard buffered inputs so they do not fire when exhaustion ends
+    const discard = [
+      ABS.Controls.ACTION.ATTACK,
+      ABS.Controls.ACTION.GUARD_START,
+      ABS.Controls.ACTION.JUMP,
+      ABS.Controls.ACTION.OVERDRIVE,
+    ];
+    for (const action of discard) {
+      while (ABS.Controls.consume(action)) { /* drain */ }
+    }
+
+    ABS.Character.applyStatus(data, 'EXHAUSTED', _rollDbDuration(EXHAUSTED_STATE_ID));
+    AudioManager.playSe({ name: EXHAUSTED_VOICE_SE, volume: 90, pitch: 100, pan: 0 });
+    ABS.emit('battle:exhausted', actor);
+  }
+
+  function setJustGuardRefund(enabled) {
+    _justGuardRefundEnabled = !!enabled;
+  }
+
   function update() {
     if (!$gameMap || !$gameParty) return;
+    // Hit stop: count down, and skip this frame's battle logic while it lasts
+    if (_hitStopFrames > 0) {
+      _hitStopFrames--;
+      return;
+    }
+    // Time stop: no stamina, guard, status, or projectile updates
+    if (ABS.TimeStop?.isFrozen?.()) return;
 
     if (_attackCooldown > 0) _attackCooldown--;
     if (_playerIFrames  > 0) _playerIFrames--;
+    if (_actionWindow > 0) _actionWindow--;
+
+    // ABS_Character owns stamina regeneration and status ticking, but its
+    // update() is never called elsewhere — ABS_Battle's per-frame hook is
+    // the one place that runs every frame during Scene_Map.
+    // Exhaustion latch. Read BEFORE regen: consumption from the previous
+    // frame leaves stamina at exactly 0 here. Reading after regen always
+    // saw a small positive value, which is why exhaustion never fired.
+    const curStamina = _playerStamina();
+    if (curStamina !== null) {
+      if (_lastStamina !== null && _lastStamina > 0 && curStamina <= 0 && !_guardSustained) {
+        _exhaustPending = true;
+      }
+      _lastStamina = curStamina;
+    }
+
+    ABS.Character.update();
 
     // Always update
     _updateGuard();
+    _regenGuardGp();
+    if (_guardState === 'none') _guardSustained = false;
+
+    if (_exhaustPending) {
+      if (_guardSustained) {
+        _exhaustPending = false;   // refund-sustained guard never exhausts
+      } else if (_actionWindow <= 0) {
+        _exhaustPending = false;
+        _enterExhausted();
+      }
+    }
     _updateDash();
     _updateAfterimages();
     _updateProjectiles();
@@ -887,7 +1210,7 @@ ABS.Battle = (() => {
     }
 
     // JUMP
-    if (ABS.Controls.consume(ABS.Controls.ACTION.JUMP)) {
+    if (!_isExhausted() && ABS.Controls.consume(ABS.Controls.ACTION.JUMP)) {
       _executeJump();
     }
 
@@ -937,6 +1260,10 @@ ABS.Battle = (() => {
     get dashActive()    { return _dashActive; },
     get odActive()      { return _odActive; },
     get attackCooldown(){ return _attackCooldown; },
+    get isExhausted()   { return _isExhausted(); },
+
+    // Passive hook: enable/disable the Just Guard stamina refund
+    setJustGuardRefund,
     // Exposed so consumers (e.g. ABS_SpriteLayer's attack-pose timing)
     // can compute how long ago an attack fired without hardcoding this
     // balance constant on their side and silently drifting out of sync
@@ -948,6 +1275,13 @@ ABS.Battle = (() => {
 
     // Called externally to deal damage to the player
     receiveDamage,
+
+    // Just Guard reflection for projectiles (returns true = reverse the shot)
+    tryReflectProjectile,
+
+    // Hit stop (ABS.TimeStop.isFrozen() includes it)
+    hitStop,
+    isHitStopped,
 
     // Data accessors for rendering plugins
     getProjectiles:  _getProjectiles,
