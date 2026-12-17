@@ -6,7 +6,7 @@
  * @plugindesc [ABS] Debug Tools — cheat-style debugging switches. Currently:
  * time stop (freezes the world), free-move while stopped, and one-frame step.
  * Load LAST, after ABS_TestDummy.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @param ToggleKey
  * @text Time Stop Key
@@ -46,6 +46,9 @@
  *   NOT frozen: message windows and event waits (so dialogues
  *   still finish), tile animations, parallax scrolling.
  *
+ *   Hit stop (ABS_Battle) and the time skip panel with its fade
+ *   (ABS_TimeSkip) freeze the same things, with or without time stop.
+ *
  * CONSOLE API
  *   ABS.TimeStop.toggle()  ABS.TimeStop.setFrozen(true|false)
  *   ABS.TimeStop.toggleFreePlayer()  ABS.TimeStop.step(n)
@@ -75,24 +78,30 @@ ABS.TimeStop = (() => {
   let _freePlayer = false; // player may still move while stopped
   let _stepFrames = 0;     // frames to simulate while stopped (step)
 
-  // Hit stop (ABS_Battle) freezes the world briefly on impact. It is
-  // folded in here so every existing gate honours it with no extra code.
-  function _hitStopped() {
-    return ABS.Battle?.isHitStopped?.() === true;
+  // Hit stop (ABS_Battle) and the time skip panel with its fade (ABS_TimeSkip)
+  // freeze the world. They are folded in here so every existing gate honours
+  // them with no extra code.
+  function _heldByOthers() {
+    return ABS.Battle?.isHitStopped?.() === true ||
+           ABS.TimeSkip?.isBusy?.() === true;
   }
 
   // True when world logic must be paused this frame
   function isFrozen() {
-    if (_hitStopped()) return true;
+    if (_heldByOthers()) return true;
     return _stopped && _stepFrames <= 0;
   }
 
   function isStopped()    { return _stopped; }
+
+  // Debug time stop holds the play-time clock (ABS_Clock). Hit stop does not:
+  // a stepped frame is a frame of world time, so it counts.
+  function isDebugHeld()  { return _stopped && _stepFrames <= 0; }
   function isFreePlayer() { return _freePlayer; }
 
   // Character-level gate: may this character's logic run this frame?
   function blocksCharacter(character) {
-    if (_hitStopped()) return true;   // hit stop: everyone waits, free move included
+    if (_heldByOthers()) return true;   // hit stop or time skip: everyone waits, free move included
     if (!isFrozen()) return false;
     if (_freePlayer && character === $gamePlayer) return false;
     return true;
@@ -133,7 +142,7 @@ ABS.TimeStop = (() => {
   });
 
   return {
-    isFrozen, isStopped, isFreePlayer, blocksCharacter,
+    isFrozen, isStopped, isDebugHeld, isFreePlayer, blocksCharacter,
     setFrozen, toggle, toggleFreePlayer, step,
     _tick,
   };
