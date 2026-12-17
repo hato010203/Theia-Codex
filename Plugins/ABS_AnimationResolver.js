@@ -7,7 +7,7 @@
  * BodyType/Learned Skills into a cached Animation Profile (which animation
  * assets to actually play). Presentation ONLY — no combat mechanics live
  * here. Depends on ABS_Core, ABS_CombatResolver.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
