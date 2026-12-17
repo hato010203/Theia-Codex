@@ -5,7 +5,7 @@
  * @target MZ
  * @plugindesc Equipment overlay configuration table.
  * Load AFTER ABS_SpriteLayer.js.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
