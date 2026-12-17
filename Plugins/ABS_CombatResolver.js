@@ -7,7 +7,7 @@
  * cached Combat Profile (Combat Style, hand assignment, guard behavior,
  * available skill trees). Combat-mechanical state ONLY — no presentation
  * concerns. Depends on ABS_Core, ABS_EquipmentManager, ABS_Character.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
