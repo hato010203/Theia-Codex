@@ -5,7 +5,7 @@
  * @target MZ
  * @plugindesc [ABS] Controls — Input bindings, input buffer, action requests.
  * Depends on ABS_Core. Load after ABS_Core.js.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
@@ -39,7 +39,7 @@
  *      E                        → SKILL_1  (active skill slot 1)
  *      Q                        → SKILL_2  (active skill slot 2)
  *      F / Enter                → INTERACT (confirm/talk)
- *      Tab / ESC                → MENU (ESC added for MZ player familiarity)
+ *      ESC                      → MENU (opens and closes the menu)
  *      Shift                    → VANILLA_DASH (built-in MZ dash)
  *
  *    Click-to-move is suppressed only while ABS.active === true.
@@ -202,8 +202,7 @@ ABS.Controls = (() => {
     69: 'absSkill1',    // E   → Skill slot 1
     81: 'absSkill2',    // Q   → Skill slot 2
     70: 'ok',           // F   → Interact/Confirm (alongside Enter=13)
-    9:  'absMenu',      // Tab → Menu/Cancel (primary)
-    27: 'absMenu',      // ESC → Menu/Cancel (familiar fallback for MZ players)
+    27: 'absMenu',      // ESC → Menu/Cancel
   };
 
   // Keys whose DEFAULT MZ mappings we deliberately override or remove
@@ -211,7 +210,7 @@ ABS.Controls = (() => {
   // 90 (Z): was 'ok', now 'absAttack'
   // 88 (X): was 'cancel', now 'absDash'
   // 32 (Space): was 'ok', now 'absJump'
-  // 9  (Tab): was 'tab', now 'absMenu'
+  // 9  (Tab): not bound here; left to RPG Maker's default for a future feature
 
   //===========================================================================
   // RIGHT MOUSE BUTTON (GUARD)
@@ -366,6 +365,7 @@ ABS.Controls = (() => {
 
   function update(scene) {
     _frameCount++;
+    _screenOpenLastFrame = _absScreenOpen();
     _pruneBuffer();
 
     // Only process gameplay input when the scene is active, ABS is active,
@@ -545,6 +545,49 @@ ABS.Controls = (() => {
   // INITIALIZATION
   //===========================================================================
   // Run at plugin-load time (before any scene is created).
+
+  //===========================================================================
+  // FIELD MENU (ESC)
+  //===========================================================================
+  // ESC is mapped to 'absMenu' above, which took RPG Maker's menu key away.
+  // absMenu also closes the ABS screens (time skip, interaction list), so the
+  // menu opens only when none of them was open at the start of this frame.
+  let _screenOpenLastFrame = false;
+
+  function _absScreenOpen() {
+    if ($gameMessage && $gameMessage.isBusy()) return true;
+    if (ABS.TimeSkip && ABS.TimeSkip.isOpen && ABS.TimeSkip.isOpen()) return true;
+    return !!(ABS.Interact && ABS.Interact.isMenuOpen && ABS.Interact.isMenuOpen());
+  }
+
+  const _Scene_Map_isMenuCalled = Scene_Map.prototype.isMenuCalled;
+  Scene_Map.prototype.isMenuCalled = function () {
+    if (Input.isTriggered('absMenu') && !_screenOpenLastFrame) return true;
+    return _Scene_Map_isMenuCalled.call(this);
+  };
+
+  // ESC now sends 'absMenu', not 'cancel', so the RPG Maker menu screens would
+  // never see a cancel. On those screens absMenu is passed on as cancel.
+  // Scene_AbsBackpack handles absMenu itself, so it is left out here.
+  function _menuScreenCancel() {
+    const scene = SceneManager._scene;
+    return scene instanceof Scene_MenuBase &&
+           scene.constructor.name !== 'Scene_AbsBackpack';
+  }
+
+  const _Input_isTriggered = Input.isTriggered;
+  Input.isTriggered = function (keyName) {
+    if (keyName === 'cancel' && _menuScreenCancel() &&
+        _Input_isTriggered.call(this, 'absMenu')) return true;
+    return _Input_isTriggered.call(this, keyName);
+  };
+
+  const _Input_isRepeated = Input.isRepeated;
+  Input.isRepeated = function (keyName) {
+    if (keyName === 'cancel' && _menuScreenCancel() &&
+        _Input_isRepeated.call(this, 'absMenu')) return true;
+    return _Input_isRepeated.call(this, keyName);
+  };
 
   _installKeyMap();
   _installMouseListeners();
