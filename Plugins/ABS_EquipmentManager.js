@@ -6,7 +6,7 @@
  * @plugindesc [ABS] Equipment Manager — Low-level hand socket access.
  * Right/Left Hand (anatomical) and Primary/Support Hand (role-based,
  * derived from Dominant Hand). Depends on ABS_Core.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
