@@ -6,7 +6,7 @@
  * @plugindesc [ABS] Sprite Layer — Body animation + equipment overlay
  * architecture. Bitmap cache proof-of-concept.
  * Phase 1: Body + Weapon (SINGLE) + Shield (FRONT_BACK).
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
