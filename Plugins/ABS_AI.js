@@ -6,7 +6,7 @@
  * @plugindesc [ABS] AI — Enemy behavior, ally AI, character swap.
  * Depends on ABS_Core, ABS_Character, ABS_Senses.
  * Load after all three.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
@@ -42,8 +42,9 @@
  *           → [player out of range] → lost(...) → return → idle
  *
  * 2. COMBAT AI (shared by Aggressive + Passive-provoked)
- *    chase → ready (wind-up) → execute (fire projectile)
- *    Projectiles are launched via ABS.Battle.launchProjectile().
+ *    chase → ready (wind-up) → execute (cast a skill: element, or melee)
+ *    An element skill is cast by ABS.Skill; a melee skill hits via ABS.Battle.meleeHitPlayer().
+ *    No Action Pattern ready (none set, or none passing its condition): no attack.
  *
  * 3. ALERT / LOST POPUPS
  *    "!" (yellow) — entity just noticed the player
@@ -64,18 +65,21 @@
  *    Full implementation: future phase.
  *
  * ============================================================
- * ENEMY NOTETAGS (event comment blocks)
+ * ENEMY DATA (Enemies database, not event comments)
  * ============================================================
- *   <enemy: id, hp, atk, def>
- *   <enemy: id, hp, atk, def, chaseRange, atkCooldown>
- *   <enemy: id, hp, atk, def, chaseRange, atkCooldown, atkRange, castTime>
- *
- *   Optional on any comment line of the same event page:
- *   <hostility: aggressive|passive|coward>   (default: aggressive)
- *   <sightRange: N>    Override sight range (see ABS_Senses)
- *   <sightAngle: N>    Override sight angle
- *   <leashRange: N>    Max tiles from origin before giving up chase
- *   <ap: N>            Armor Points (see ABS_Character)
+ *   Event comment (first page):  <enemy: id>
+ *   Enemies database entry:
+ *     parameters        MHP, ATK, DEF
+ *     Action Patterns   the skills the enemy uses (rated; conditions: HP, MP,
+ *                       state, party level, switch; a turn condition never passes)
+ *     note tags         <hostility: aggressive|passive|coward>  (default: aggressive)
+ *                       <chaseRange: N> <atkCooldown: N> <atkDelay: N>
+ *                       The wind-up starts within reach of the longest Action Pattern skill (no atkRange tag).
+ *                       atkDelay: frames of wind-up before an attack fires (default 30).
+ *                       A skill's own cast time is set on the skill (<castTime: N>).
+ *                       <leashRange: N>   Max tiles from origin before giving up chase
+ *                       <ap: N>           Armor Points (see ABS_Character)
+ *   Still event comments for now: <sightRange: N>, <sightAngle: N> (ABS_Senses)
  *
  * ============================================================
  * EVENTS EMITTED (ABS.emit)
@@ -112,10 +116,9 @@ ABS.AI = (() => {
   const ALERT_FREEZE_FRAMES   = 45;  // freeze on "!" before acting (~0.75s)
   const LOST_FREEZE_FRAMES    = 60;  // freeze on "..." before returning (~1s)
   const DEFAULT_LEASH_RANGE   = 30;  // tiles from origin before leashing
-  const DEFAULT_CHASE_RANGE   = 4;   // tiles — kept for atkRange checks
-  const DEFAULT_ATK_RANGE     = 3;   // tiles — stop and wind up
+  const DEFAULT_CHASE_RANGE   = 4;   // tiles — parsed, not used by the chase yet
   const DEFAULT_ATK_COOLDOWN  = 60;  // frames between attacks
-  const DEFAULT_CAST_TIME     = 30;  // frames of wind-up before firing
+  const DEFAULT_ATK_DELAY     = 30;  // frames of wind-up before an attack fires
   const ALERT_POPUP_LIFE      = 75;  // frames the popup sprite lives
   const STAGGER_FRAMES        = 60;  // enemy stagger from Just Guard parry
 
@@ -126,61 +129,224 @@ ABS.AI = (() => {
   //===========================================================================
   // SECTION 1 — ENEMY DATA PARSING
   //===========================================================================
-  // Parses enemy notetags from event comment blocks and stores the runtime
-  // data on $gameMap._absEnemyData for backward compatibility with any
-  // existing code that reads from that location.
+  // Parses enemy data for the event. The event's comment carries only the
+  // database id, <enemy: id>. Everything else comes from the Enemies database.
+  // Enemy tags are read from the event's FIRST page in the database, never the
+  // current page: a body page (ABS_Death) has no <enemy:> comment.
+  function _baseComments(eventId) {
+    const dbEvent = $dataMap && $dataMap.events ? $dataMap.events[eventId] : null;
+    const page = dbEvent && dbEvent.pages ? dbEvent.pages[0] : null;
+    if (!page || !page.list) return '';
+    return page.list
+      .filter(cmd => cmd.code === 108 || cmd.code === 408)
+      .map(cmd => cmd.parameters[0])
+      .join('\n');
+  }
 
   /**
-   * Build enemy runtime data from an event's comment notetags.
-   * Returns null if no <enemy: ...> tag is found.
+   * The database enemy id: the number in the event's <enemy: id> tag, or 0.
+   * Everything else about the enemy lives on its Enemies database entry.
+   * @param {number} eventId
+   * @returns {number}
+   */
+  function enemyIdOf(eventId) {
+    const m = _baseComments(eventId).match(/<enemy:\s*(\d+)\s*>/i);
+    return m ? Number(m[1]) : 0;
+  }
+
+  /**
+   * The Enemies database entry of an event, or null.
+   * @param {number} eventId
+   * @returns {Object|null}
+   */
+  function enemyDbOf(eventId) {
+    const id = enemyIdOf(eventId);
+    return (id > 0 && $dataEnemies && $dataEnemies[id]) || null;
+  }
+
+  // How far an enemy can strike: the longest reach of its Action Patterns (rating > 0), so it
+  // winds up as soon as the player is within reach. An element skill reaches its <Range> end
+  // (ABS_Skill, default 6); a melee skill its <Range> end (ABS_Battle, default 1). None: 1.
+  function _windUpRange(actions) {
+    let reach = 0;
+    for (const a of actions) {
+      if (!(Number(a.rating) > 0)) continue;
+      const info = ABS.Skill && ABS.Skill.skillInfo ? ABS.Skill.skillInfo(a.skillId) : null;
+      let r = 1;
+      if (info) {
+        r = info.range;
+      } else {
+        const m = ABS.Battle && ABS.Battle.rangeOf ? ABS.Battle.rangeOf(a.skillId) : null;
+        if (m) r = m.b;
+      }
+      reach = Math.max(reach, r);
+    }
+    return reach > 0 ? reach : 1;
+  }
+
+  /**
+   * Build enemy runtime data from the event's <enemy: id> tag and its
+   * Enemies database entry: HP, ATK and DEF from the parameters, timing and
+   * behaviour from note tags, skills from the Action Patterns.
+   * Returns null if the event is not an enemy.
    * @param {Game_Event} event
    * @returns {Object|null}
    */
   function parseEnemyData(event) {
     if (!event) return null;
-    const comments = ABS.Notetag.allComments(event);
-    if (!comments) return null;
-
-    // Base stats: <enemy: id, hp, atk, def[, chaseRange, atkCooldown[, atkRange, castTime]]>
-    const base = comments.match(
-      /<enemy:\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*(\d+)\s*,\s*(\d+))?)?>/i
-    );
-    if (!base) return null;
-
-    // Optional notetags (any comment line on the same page)
-    const hostilityMatch = comments.match(/<hostility:\s*(aggressive|passive|coward)\s*>/i);
-    const leashMatch     = comments.match(/<leashRange:\s*(\d+)\s*>/i);
-
-    const data = {
-      // Identity
-      enemyId:  Number(base[1]),
-      // Stats
-      hp:       Number(base[2]),
-      maxHp:    Number(base[2]),
-      atk:      Number(base[3]),
-      def:      Number(base[4]),
-      // Combat timing
-      chaseRange:  base[5] ? Number(base[5]) : DEFAULT_CHASE_RANGE,
-      atkCooldown: base[6] ? Number(base[6]) : DEFAULT_ATK_COOLDOWN,
-      atkRange:    base[7] ? Number(base[7]) : DEFAULT_ATK_RANGE,
-      castTime:    base[8] ? Number(base[8]) : DEFAULT_CAST_TIME,
-      // Behavior
-      hostility:   hostilityMatch ? hostilityMatch[1].toLowerCase() : 'aggressive',
-      leashRange:  leashMatch     ? Number(leashMatch[1]) : DEFAULT_LEASH_RANGE,
+    const eventId = event.eventId();
+    const id = enemyIdOf(eventId);
+    if (!id) {
+      if (/<enemy:/i.test(_baseComments(eventId))) {
+        ABS.Debug.warn('AI', `event ${eventId}: <enemy:> takes only the database id, e.g. <enemy: 1>`);
+      }
+      return null;
+    }
+    const db = enemyDbOf(eventId);
+    if (!db) {
+      ABS.Debug.warn('AI', `event ${eventId}: no enemy ${id} in the Enemies database`);
+      return null;
+    }
+    const params = db.params || [];
+    const hp = params[0] || 0;
+    return {
+      eventId:     eventId,
+      enemyId:     id,
+      // Stats: RM parameters (0 max HP, 2 ATK, 3 DEF)
+      hp:          hp,
+      maxHp:       hp,
+      atk:         params[2] || 0,
+      def:         params[3] || 0,
+      // Timing and behaviour: enemy note tags, with defaults
+      chaseRange:  ABS.Notetag.getNumber(db, 'chaseRange', DEFAULT_CHASE_RANGE),
+      atkCooldown: ABS.Notetag.getNumber(db, 'atkCooldown', DEFAULT_ATK_COOLDOWN),
+      windUpRange: _windUpRange(db.actions || []),
+      atkDelay:    ABS.Notetag.getNumber(db, 'atkDelay', DEFAULT_ATK_DELAY),
+      hostility:   ABS.Notetag.getString(db, 'hostility', 'aggressive').toLowerCase(),
+      leashRange:  ABS.Notetag.getNumber(db, 'leashRange', DEFAULT_LEASH_RANGE),
+      // Skills: the Action Patterns of the database entry
+      actions:     db.actions || [],
       // Origin (home tile for leash / return behavior)
       originX: event.x,
       originY: event.y,
       // --- Runtime state ---
-      aiState:              'idle',
-      alertTimer:           0,
-      lostTimer:            0,
-      atkTimer:             0,
-      castTimer:            0,
-      staggerTimer:         0,
-      wasAttackedByPlayer:  false,
+      aiState:             'idle',
+      alertTimer:          0,
+      lostTimer:           0,
+      atkTimer:            0,
+      delayTimer:          0,
+      castBegun:           false,
+      wasAttackedByPlayer: false,
     };
+  }
 
-    return data;
+  //===========================================================================
+  // ENEMY SKILLS — chosen from the database Action Patterns
+  //===========================================================================
+  // MP percent of an enemy (RM's MP condition). An enemy spends no MP and has no MP
+  // recovery, so it stays at its full MP from the Enemies database; no MP means 0%.
+  function _mpPercent(data) {
+    const db = enemyDbOf(data.eventId);
+    const mmp = db && db.params ? (db.params[1] || 0) : 0;
+    return mmp > 0 ? 100 : 0;
+  }
+
+  // Whether an enemy stands in RM state stateId. An enemy has no RM battler: its RM
+  // states are the creature fire and water states of ABS_Chemistry (12-17).
+  function _enemyHasState(data, stateId) {
+    if (!ABS.Chemistry || !ABS.Chemistry.stateOf || !$gameMap) return false;
+    return ABS.Chemistry.stateOf($gameMap.mapId(), data.eventId).stateId === stateId;
+  }
+
+  // RM's party level condition: the highest level in the party
+  function _partyHighestLevel() {
+    const members = $gameParty ? $gameParty.members() : [];
+    return members.reduce((top, a) => Math.max(top, a.level || 0), 0);
+  }
+
+  // RM action conditions, all of them except turn. Turn (1) is never met: turn-based
+  // battle is not used, so an Action Pattern with a turn condition is never ready.
+  // Unknown types never pass.
+  function _actionReady(action, data) {
+    const p1 = action.conditionParam1;
+    const p2 = action.conditionParam2;
+    switch (action.conditionType) {
+      case 0: return true;
+      case 2: {
+        const pct = data.maxHp > 0 ? (data.hp / data.maxHp) * 100 : 0;
+        return pct >= p1 && pct <= p2;
+      }
+      case 3: {
+        const pct = _mpPercent(data);
+        return pct >= p1 && pct <= p2;
+      }
+      case 4: return _enemyHasState(data, p1);
+      case 5: return _partyHighestLevel() >= p1;
+      case 6: return !!$gameSwitches && $gameSwitches.value(p1);
+      default: return false;
+    }
+  }
+
+  /**
+   * Picks one skill from the Action Patterns: among the actions whose
+   * condition passes, a random draw weighted by rating.
+   * @param {Object} data  enemy runtime data
+   * @returns {number} skill id, or 0 when nothing can be used
+   */
+  function chooseAction(data) {
+    const pool = [];
+    let total = 0;
+    for (const a of data.actions || []) {
+      const w = Number(a.rating) || 0;
+      if (w <= 0 || !_actionReady(a, data)) continue;
+      pool.push({ skillId: a.skillId, w: w });
+      total += w;
+    }
+    if (total <= 0) return 0;
+    let r = Math.random() * total;
+    for (const c of pool) {
+      r -= c.w;
+      if (r < 0) return c.skillId;
+    }
+    return pool[pool.length - 1].skillId;
+  }
+
+  // True while this enemy is casting a skill (ABS_Skill)
+  function _isCasting(event) {
+    return !!(ABS.Skill && ABS.Skill.isCasting && ABS.Skill.isCasting(event));
+  }
+
+  // True while this enemy is in BREAK (ABS_Character): it can neither act nor move
+  function _isBroken(event) {
+    return !!(ABS.Character && ABS.Character.isIncapacitated(ABS.Character.getEnemyCharData(event.eventId())));
+  }
+
+  // While casting, an enemy moves at its skill's castSpeed, toward the player
+  // (the same rule as the player's). castSpeed 0 holds it still.
+  function _moveWhileCasting(event, data) {
+    const c = ABS.Skill.castOf(event);
+    if (!c || c.castSpeed <= 0) return;
+    if (!isPlayerWithinLeash(data)) return;      // no chase past the leash
+    if (distToPlayer(event) <= 1 || event.isMoving()) return;
+    event.moveTowardCharacter($gamePlayer);
+  }
+
+  /**
+   * The execute step: cast the chosen action. An element skill goes through
+   * ABS_Skill. Any other skill is a melee attack (ABS_Battle.meleeHitPlayer), with
+   * RM's damage formula, within reach. No Action Pattern ready: no attack at all.
+   * @param {Game_Event} event
+   * @param {Object} data
+   */
+  function castChosenAction(event, data) {
+    // No Action Pattern set, or none ready: no attack
+    const skillId = chooseAction(data);
+    if (!skillId) return;
+    if (ABS.Skill && ABS.Skill.skillInfo(skillId)) {
+      ABS.Skill.use(skillId, { caster: event, dir: event.direction(), aimAtPlayer: true });
+      return;
+    }
+    if (ABS.Battle && ABS.Battle.meleeHitPlayer) ABS.Battle.meleeHitPlayer(event, skillId, data);
   }
 
   /**
@@ -350,7 +516,7 @@ ABS.AI = (() => {
   // SECTION 5 — COMBAT AI (shared by Aggressive + Provoked Passive)
   //===========================================================================
   // Called when the enemy is in chase/ready/execute states.
-  // Fires projectiles via ABS.Battle.launchProjectile().
+  // Casts the enemy's chosen Action Pattern (see castChosenAction).
 
   function _runCombatAI(event, data) {
     if (data.atkTimer > 0) data.atkTimer--;
@@ -365,9 +531,9 @@ ABS.AI = (() => {
           return;
         }
         // In attack range and off cooldown: wind up
-        if (dist <= data.atkRange && data.atkTimer <= 0) {
+        if (dist <= data.windUpRange && data.atkTimer <= 0) {
           _setState(event, data, 'ready');
-          data.castTimer = data.castTime;
+          data.delayTimer = data.atkDelay;
           event.turnTowardCharacter($gamePlayer);
           return;
         }
@@ -380,23 +546,28 @@ ABS.AI = (() => {
 
       case 'ready': {
         event.turnTowardCharacter($gamePlayer);
-        data.castTimer--;
+        data.delayTimer--;
         // Player fled during wind-up: abort
         if (!isPlayerWithinLeash(data)) {
           _enterLost(event, data);
           return;
         }
-        if (data.castTimer <= 0) {
+        if (data.delayTimer <= 0) {
           _setState(event, data, 'execute');
         }
         break;
       }
 
       case 'execute': {
-        // Fire projectile toward player's CURRENT tile (locked at this moment)
-        if (ABS.Battle?.launchProjectile) {
-          ABS.Battle.launchProjectile(event, data);
+        if (_isCasting(event)) {               // a cast is under way
+          _moveWhileCasting(event, data);
+          break;
         }
+        if (!data.castBegun) {
+          castChosenAction(event, data);
+          if (_isCasting(event)) { data.castBegun = true; break; }
+        }
+        data.castBegun = false;
         data.atkTimer = data.atkCooldown;
         _setState(event, data, 'chase');
         break;
@@ -542,9 +713,11 @@ ABS.AI = (() => {
   function updateEnemy(event, data) {
     if (!data || data.hp <= 0) return;
 
-    // Staggered: fully frozen until timer expires
-    if (data.staggerTimer > 0) {
-      data.staggerTimer--;
+    // Staggered, Broken, or any other status that blocks actions: frozen until
+    // it ends (ABS_Character counts it down). A cast under way is cancelled;
+    // the stagger itself already cancelled it (ABS_Combat).
+    if (_isBroken(event)) {
+      if (_isCasting(event)) ABS.Skill.cancelCast(event);
       return;
     }
 
@@ -662,11 +835,27 @@ ABS.AI = (() => {
   //===========================================================================
   // PUBLIC API
   //===========================================================================
+  // COMBAT STATE. In combat while a living enemy is alert, chasing or winding
+  // up. ABS_TimeSkip refuses to skip the time while this is true.
+  const COMBAT_STATES = ['alert', 'chase', 'ready', 'execute'];
+
+  function isInCombat() {
+    const all = $gameMap?._absEnemyData || {};
+    return Object.keys(all).some(k => {
+      const d = all[k];
+      return !!d && d.hp > 0 && COMBAT_STATES.includes(d.aiState);
+    });
+  }
+
   return {
     // Enemy data
     parseEnemyData,
+    enemyIdOf,
+    enemyDbOf,
     getEnemyData,
     provokeEnemy,
+    chooseAction,
+    castChosenAction,
 
     // Per-event update (exposed for testing)
     updateEnemy,
@@ -678,6 +867,7 @@ ABS.AI = (() => {
     distToPlayer,
     distToOrigin,
     isPlayerWithinLeash,
+    isInCombat,
 
     // Ally AI + Character Swap (stubs)
     AllyAI,
