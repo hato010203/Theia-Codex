@@ -5,7 +5,7 @@
  * @target MZ
  * @plugindesc [ABS] Character — Stats, Armor Points, Status States, OverDrive.
  * Depends on ABS_Core. Load after ABS_Core.js.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
@@ -86,11 +86,11 @@
  *   <guardApReduction: N>  Bonus AP damage reduction while Guarding (%)
  *
  * ============================================================
- * NOTETAGS — ENEMY EVENTS (comment blocks)
+ * NOTETAGS — ENEMIES (Enemies database note)
  * ============================================================
- *   <ap: N>             Enemy's max Armor Points
+ *   <ap: N>             Enemy's max Armor Points (from its database entry)
  *   <odValue: N>        OD gauge fill given to the PLAYER when this
- *                       enemy is hit or defeated
+ *                       enemy is hit or defeated (event comment, for now)
  *
  * ============================================================
  * EVENTS EMITTED (ABS.emit)
@@ -326,10 +326,10 @@ ABS.Character = (() => {
   }
 
   function _buildEnemyCharData(eventId) {
-    const event = $gameMap?.event(eventId);
-    const maxAp = event
-      ? ABS.Notetag.fromComments(event, 'ap', 0, 'number')
-      : 0;
+    // Enemy AP is on the enemy's database entry (note), not on the event
+    const dbId = ABS.AI ? ABS.AI.enemyIdOf(eventId) : 0;
+    const dbEnemy = dbId && $dataEnemies ? $dataEnemies[dbId] : null;
+    const maxAp = dbEnemy ? ABS.Notetag.getNumber(dbEnemy, 'ap', 0) : 0;
 
     return {
       type:     'enemy',
