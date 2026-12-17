@@ -6,7 +6,7 @@
  * @plugindesc [ABS] Senses — Perception layer. Sight, hearing, and the
  * unified canSense() API. Implements Laws of the World 001, 003, 004.
  * Depends on ABS_Core. Load after ABS_Core.js.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
