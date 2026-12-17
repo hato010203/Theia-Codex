@@ -7,7 +7,7 @@
  * either in a fixed direction or aimed at the player, so guard, Just Guard
  * reflection and Guard Break can be tested in play. Depends on ABS_Core,
  * ABS_Battle, ABS_AI. Load after ABS_AI and ABS_Battle.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @param OnSwitch
  * @text Enable Switch
@@ -256,14 +256,17 @@ ABS.TestDummy = (() => {
     _projectiles.splice(index, 1);
   }
 
-  function _resolveHit(p) {
-    // The shot comes from behind its travel direction. ABS_Battle's guard test
-    // uses this virtual source to get front / side / rear.
-    const source = {
+  // The shot comes from behind its travel direction: a virtual source point for
+  // ABS_Battle's guard tests (front / side / rear) and its Just Guard reflection.
+  function _shotSource(p) {
+    return {
       x: $gamePlayer.x - p.ux,
       y: $gamePlayer.y - p.uy,
     };
-    const dealt = ABS.Battle.receiveDamage(p.dmg, { atk: p.dmg, name: 'TestDummy' }, source, false);
+  }
+
+  function _resolveHit(p) {
+    const dealt = ABS.Battle.receiveDamage(p.dmg, { atk: p.dmg, name: 'TestDummy' }, _shotSource(p), false);
     console.log(`[ABS] TestDummy projectile hit: ATK ${p.dmg}, HP dealt ${dealt}` +
       (dealt === 0 ? ' (blocked, or i-frames)' : ''));
   }
@@ -287,8 +290,7 @@ ABS.TestDummy = (() => {
       data.hp = Math.max(1, data.hp - dmg);   // training dummy never dies
       console.log(`[ABS] TestDummy reflected shot hit the dummy: ${dmg} dmg, dummy HP ${data.hp}`);
     }
-    const spriteset = SceneManager._scene?._spriteset;
-    spriteset?.createAbsDamagePopup?.(p.owner, dmg);
+    ABS.emit('battle:damageNumber', p.owner, dmg);
   }
 
   function _updateProjectiles() {
@@ -313,7 +315,7 @@ ABS.TestDummy = (() => {
 
       const dist = Math.hypot(p.x - $gamePlayer._realX, p.y - $gamePlayer._realY);
       if (dist <= PROJ_HIT_RADIUS) {
-        if (ABS.Battle.tryReflectProjectile()) {
+        if (ABS.Battle.tryReflectProjectile(_shotSource(p))) {
           _reflect(p);
           _placeSprite(p);
         } else {
