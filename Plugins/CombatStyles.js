@@ -4,7 +4,7 @@
 /*:
  * @target MZ
  * @plugindesc Combat Style mapping table. Load AFTER ABS_CombatResolver.js.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
