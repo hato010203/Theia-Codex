@@ -6,7 +6,7 @@
  * @plugindesc [ABS] Core — Foundation for the entire Action Battle System.
  * Every other ABS plugin depends on this. Nothing depends on it.
  * Load this FIRST in the plugin list.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
