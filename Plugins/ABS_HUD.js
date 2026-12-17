@@ -6,7 +6,7 @@
  * @plugindesc [ABS] HUD — HP gauge, SP arc, OD star, enemy HP display,
  * damage/alert popups. Depends on ABS_Core, ABS_Character, ABS_Battle.
  * Load after all three.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @help
  * ============================================================
@@ -113,6 +113,9 @@ ABS.HUD = (() => {
   // Damage/alert popups
   const POPUP_LIFE            = 40;   // frames
   const POPUP_VY              = -1;   // px/frame rise speed
+  const CRIT_POPUP_LIFE       = 55;   // frames a critical popup lives
+  const CRIT_POP_FRAMES       = 10;   // a critical popup starts large and settles over this many frames
+  const CRIT_POP_START_SCALE  = 1.8;
   const ALERT_POPUP_LIFE      = 75;
   const ALERT_POPUP_VY        = -0.4;
   const ALERT_POPUP_RISE_TIME = 20;
@@ -586,6 +589,16 @@ ABS.HUD = (() => {
     bitmap.baseTexture.update();
   }
 
+  // Name above the enemy HP bar: the enemy database name when the event has
+  // an <enemy: id, ...> tag, else the event's own name, else 'Enemy'.
+  // Game_Event.event is a method, so it must be called.
+  function _enemyDisplayName(data, event) {
+    const dbEnemy = data?.enemyId ? $dataEnemies?.[data.enemyId] : null;
+    if (dbEnemy?.name) return dbEnemy.name;
+    const dbEvent = event && typeof event.event === 'function' ? event.event() : null;
+    return dbEvent?.name || 'Enemy';
+  }
+
   function _updateEnemyHp(sprite) {
     if (!sprite) return;
 
@@ -606,9 +619,7 @@ ABS.HUD = (() => {
 
     const hp    = _enemyHpTarget.hp    ?? 0;
     const maxHp = _enemyHpTarget.maxHp ?? 1;
-    const name  = _enemyHpEvent?.event?.name?.()
-               ?? _enemyHpEvent?.characterName?.()
-               ?? 'Enemy';
+    const name  = _enemyDisplayName(_enemyHpTarget, _enemyHpEvent);
 
     if (hp   !== sprite._absLastHp   ||
         maxHp !== sprite._absLastMhp  ||
@@ -629,15 +640,20 @@ ABS.HUD = (() => {
   // called from anywhere with SceneManager._scene._spriteset.
 
   if (!Spriteset_Map.prototype.createAbsDamagePopup) {
-    Spriteset_Map.prototype.createAbsDamagePopup = function (event, value) {
-      const sprite = new Sprite(new Bitmap(120, 48));
-      sprite.bitmap.fontSize     = 24;
-      sprite.bitmap.textColor    = '#ff4444';
-      sprite.bitmap.outlineColor = 'rgba(0,0,0,0.6)';
-      sprite.bitmap.outlineWidth = 3;
-      sprite.bitmap.drawText(String(value), 0, 0, 120, 48, 'center');
+    Spriteset_Map.prototype.createAbsDamagePopup = function (event, value, opts) {
+      const crit = !!(opts && opts.critical);
+      const W = crit ? 160 : 120;
+      const H = crit ? 64 : 48;
+      const sprite = new Sprite(new Bitmap(W, H));
+      sprite.bitmap.fontSize     = crit ? 38 : 24;
+      sprite.bitmap.fontBold     = crit;
+      sprite.bitmap.textColor    = crit ? '#ffd23a' : '#ff4444';
+      sprite.bitmap.outlineColor = crit ? 'rgba(120,0,0,0.9)' : 'rgba(0,0,0,0.6)';
+      sprite.bitmap.outlineWidth = crit ? 5 : 3;
+      sprite.bitmap.drawText(String(value), 0, 0, W, H, 'center');
       sprite.anchor.x = 0.5;
       sprite.anchor.y = 1;
+      if (crit) sprite._absPopFrames = CRIT_POP_FRAMES;   // starts large, settles to normal size
 
       const tgt = event === $gamePlayer
         ? this._characterSprites?.find(s => s._character === $gamePlayer)
@@ -645,7 +661,7 @@ ABS.HUD = (() => {
 
       if (tgt) { sprite.x = tgt.x; sprite.y = tgt.y - 24; }
 
-      sprite._absLife = POPUP_LIFE;
+      sprite._absLife = crit ? CRIT_POPUP_LIFE : POPUP_LIFE;
       sprite._absVy   = POPUP_VY;
       if (!this._absPopups) this._absPopups = [];
       this._tilemap.addChild(sprite);
@@ -704,6 +720,11 @@ ABS.HUD = (() => {
     const popupsFrozen = ABS.TimeStop?.isFrozen?.() === true;
     for (let i = popupsFrozen ? -1 : this._absPopups.length - 1; i >= 0; i--) {
       const s = this._absPopups[i];
+      if (s._absPopFrames > 0) {
+        const k = s._absPopFrames / CRIT_POP_FRAMES;   // 1 -> 0
+        s.scale.x = s.scale.y = 1 + (CRIT_POP_START_SCALE - 1) * k;
+        s._absPopFrames--;
+      }
       if (s._absRiseTime !== undefined) {
         if (s._absRiseTime > 0) { s.y += s._absVy; s._absRiseTime--; }
       } else {
@@ -768,6 +789,14 @@ ABS.HUD = (() => {
     if (scene?._absHpBarSprite) {
       scene._absHpBarSprite._absFlash = 15;
     }
+  });
+
+  // Every HP loss shows its number: the sources emit 'battle:damageNumber'
+  // (target, value), where the target is an event or $gamePlayer.
+  ABS.on('battle:damageNumber', (target, value, opts) => {
+    if (!(value > 0) || !target) return;
+    const spriteset = SceneManager._scene?._spriteset;
+    spriteset?.createAbsDamagePopup?.(target, value, opts);
   });
 
   // Set enemy target when player lands a hit
