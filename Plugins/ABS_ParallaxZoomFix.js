@@ -6,7 +6,7 @@
  * @plugindesc Fixes parallax black borders during camera zoom-out, with
  * ZERO risk of visible duplication for non-tileable art. Uses a companion
  * sprite that never moves the original — see help for full explanation.
- * @author K. June
+ * @author Claude (Anthropic AI)
  *
  * @param preventBitmapRepeat
  * @text Rendering Mode
